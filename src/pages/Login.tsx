@@ -5,7 +5,7 @@ import {
   IconButton, InputAdornment, Avatar, Tooltip
 } from '@mui/material';
 import {
-  Layers, Lock, Mail, ArrowRight, KeyRound, Eye, EyeOff, UserCheck,
+  Lock, Mail, ArrowRight, KeyRound, Eye, EyeOff, UserCheck,
   ShieldAlert, PhoneCall, Copy, Check, Send, ExternalLink
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
@@ -209,8 +209,12 @@ Atenciosamente.`;
       <Card className="w-full max-w-md bg-white dark:bg-slate-900 shadow-2xl border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden z-10">
         {/* Brand Header */}
         <Box className="bg-slate-950 p-8 text-center border-b border-slate-800">
-          <Box className="w-14 h-14 mx-auto mb-3 rounded-2xl bg-gradient-to-tr from-slate-900 via-blue-900 to-blue-600 flex items-center justify-center text-white font-black shadow-lg">
-            <Layers className="w-8 h-8 text-blue-400" />
+          <Box className="w-16 h-16 mx-auto mb-3 p-1.5 rounded-2xl bg-white flex items-center justify-center shadow-lg border border-slate-200">
+            <img
+              src="/assets/aistudio/Gemini_Generated_Image_27fd2f11722f258e_cb516ac3.png"
+              alt="AlmoxPlus ERP"
+              className="w-full h-full object-contain"
+            />
           </Box>
           <Typography variant="h5" className="font-extrabold text-white tracking-tight">
             Almox<span className="text-blue-500">Plus</span> ERP

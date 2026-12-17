@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import {
   Box, Typography, Tabs, Tab, Button, Dialog, DialogTitle, DialogContent,
   DialogActions, TextField, MenuItem, Select, FormControl, InputLabel,
-  Alert, Chip, IconButton, Tooltip, RadioGroup, FormControlLabel, Radio
+  Alert, Chip, IconButton, Tooltip, RadioGroup, FormControlLabel, Radio,
+  Autocomplete
 } from '@mui/material';
 import {
   ArrowRightLeft, Eye, Paperclip, Upload, Printer, FileText,
@@ -21,6 +22,45 @@ import {
   downloadProductCSVTemplate, parseProductsCSV,
   CSVParseResult, PRODUCT_CSV_COLUMNS
 } from '../utils/csvProductUtils';
+
+const normalizeSearchText = (text: string) =>
+  (text || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+const filterProductOptions = (options: Product[], inputValue: string): Product[] => {
+  const query = normalizeSearchText(inputValue);
+  if (!query) return options;
+
+  const tokens = query.split(/\s+/).filter(Boolean);
+  const scored: { product: Product; score: number }[] = [];
+
+  for (const p of options) {
+    const code = normalizeSearchText(p.code);
+    const name = normalizeSearchText(p.name);
+    const category = normalizeSearchText(p.category);
+    const combined = `${code} ${name} ${category}`;
+
+    if (!tokens.every(tok => combined.includes(tok))) continue;
+
+    // Prioriza itens cujo nome ou código começam exatamente com o texto digitado (iniciais)
+    let score = 3;
+    if (name.startsWith(query) || code.startsWith(query)) {
+      score = 0;
+    } else if (name.split(/\s+/).some(word => word.startsWith(tokens[0]))) {
+      score = 1;
+    } else if (tokens.every(tok => `${code} ${name}`.includes(tok))) {
+      score = 2;
+    }
+
+    scored.push({ product: p, score });
+  }
+
+  scored.sort((a, b) => a.score - b.score || a.product.name.localeCompare(b.product.name));
+  return scored.map(s => s.product);
+};
 
 export const Almoxarifado: React.FC = () => {
   const { currentUser } = useAuth();
@@ -415,6 +455,10 @@ export const Almoxarifado: React.FC = () => {
     e.preventDefault();
     if (!currentUser) return;
     setFormError(null);
+    if (!movementForm.productId) {
+      setFormError('Selecione um produto na lista.');
+      return;
+    }
     try {
       dataService.registerMovement(
         movementForm.productId,
@@ -633,7 +677,18 @@ export const Almoxarifado: React.FC = () => {
           subTitle="Registros rastreáveis de entradas, saídas e ajustes."
           columns={movementColumns}
           data={movements}
-          onAddClick={() => setMovementModalOpen(true)}
+          onAddClick={() => {
+            setFormError(null);
+            setMovementForm(prev => ({
+              ...prev,
+              productId: '',
+              quantity: 1,
+              branch: (selectedBranch === 'GLOBAL' ? currentUser?.branch || 'SP' : selectedBranch) as Branch,
+              notes: '',
+              documentNumber: ''
+            }));
+            setMovementModalOpen(true);
+          }}
           addButtonLabel="Registrar Nova Movimentação"
           canEditOrAdd={canEdit}
         />
@@ -822,20 +877,42 @@ export const Almoxarifado: React.FC = () => {
           <DialogContent dividers className="space-y-4">
             {formError && <Alert severity="error">{formError}</Alert>}
 
-            <FormControl fullWidth required>
-              <InputLabel>Selecione o Produto</InputLabel>
-              <Select
-                value={movementForm.productId}
-                onChange={(e) => setMovementForm({ ...movementForm, productId: e.target.value })}
-                label="Selecione o Produto"
-              >
-                {state.products.map(p => (
-                  <MenuItem key={p.id} value={p.id}>
-                    {p.code} - {p.name} (Disp: {p.stockByBranch[movementForm.branch] || 0} {p.unit})
-                  </MenuItem>
-                ))}
-              </Select>
-            </FormControl>
+            <Autocomplete
+              options={state.products}
+              value={state.products.find(p => p.id === movementForm.productId) || null}
+              onChange={(_, newValue) => setMovementForm({ ...movementForm, productId: newValue ? newValue.id : '' })}
+              getOptionLabel={(p) => `${p.code} - ${p.name}`}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              filterOptions={(options, { inputValue }) => filterProductOptions(options, inputValue)}
+              noOptionsText="Nenhum produto encontrado"
+              clearText="Limpar"
+              openText="Abrir lista"
+              closeText="Fechar lista"
+              renderOption={(props, p) => {
+                const { key, ...optionProps } = props;
+                const avail = p.stockByBranch[movementForm.branch] || 0;
+                return (
+                  <li key={key} {...optionProps}>
+                    <div className="flex flex-col py-0.5 w-full">
+                      <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+                        {p.code} - {p.name}
+                      </span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        {p.category} • Disp. ({movementForm.branch}): {avail} {p.unit}
+                      </span>
+                    </div>
+                  </li>
+                );
+              }}
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label="Selecione ou Digite o Produto"
+                  placeholder="Digite o nome, iniciais ou código SKU..."
+                  required={!movementForm.productId}
+                />
+              )}
+            />
 
             <FormControl fullWidth required>
               <InputLabel>Tipo de Movimentação</InputLabel>
@@ -932,20 +1009,39 @@ export const Almoxarifado: React.FC = () => {
               </Select>
             </FormControl>
 
-            <FormControl fullWidth required>
-              <InputLabel>Selecione o Produto</InputLabel>
-              <Select
-                value={transferForm.productId}
-                onChange={(e) => setTransferForm({ ...transferForm, productId: e.target.value })}
-                label="Selecione o Produto"
-              >
-                {state.products.map(p => (
-                  <MenuItem key={p.id} value={p.id}>
-                    {p.code} - {p.name} (Disp na Origem: {p.stockByBranch[transferForm.originBranch] || 0})
-                  </MenuItem>
-                ))}
-              </Select>
-            </FormControl>
+            <Autocomplete
+              options={state.products}
+              value={state.products.find(p => p.id === transferForm.productId) || null}
+              onChange={(_, newValue) => setTransferForm({ ...transferForm, productId: newValue ? newValue.id : '' })}
+              getOptionLabel={(p) => `${p.code} - ${p.name}`}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              filterOptions={(options, { inputValue }) => filterProductOptions(options, inputValue)}
+              noOptionsText="Nenhum produto encontrado"
+              renderOption={(props, p) => {
+                const { key, ...optionProps } = props;
+                const avail = p.stockByBranch[transferForm.originBranch] || 0;
+                return (
+                  <li key={key} {...optionProps}>
+                    <div className="flex flex-col py-0.5 w-full">
+                      <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+                        {p.code} - {p.name}
+                      </span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        Disp. na Origem ({transferForm.originBranch}): {avail} {p.unit}
+                      </span>
+                    </div>
+                  </li>
+                );
+              }}
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label="Selecione ou Digite o Produto"
+                  placeholder="Digite o nome, iniciais ou código SKU..."
+                  required={!transferForm.productId}
+                />
+              )}
+            />
 
             <TextField
               fullWidth
@@ -977,21 +1073,41 @@ export const Almoxarifado: React.FC = () => {
         <form onSubmit={handleCreateReq}>
           <DialogTitle className="font-bold">Criar Solicitação de Suprimentos</DialogTitle>
           <DialogContent dividers className="space-y-4">
-            <FormControl fullWidth required>
-              <InputLabel>Selecione o Produto</InputLabel>
-              <Select
-                value={reqForm.items[0].productId}
-                onChange={(e) => setReqForm({
-                  ...reqForm,
-                  items: [{ ...reqForm.items[0], productId: e.target.value }]
-                })}
-                label="Selecione o Produto"
-              >
-                {state.products.map(p => (
-                  <MenuItem key={p.id} value={p.id}>{p.code} - {p.name}</MenuItem>
-                ))}
-              </Select>
-            </FormControl>
+            <Autocomplete
+              options={state.products}
+              value={state.products.find(p => p.id === reqForm.items[0].productId) || null}
+              onChange={(_, newValue) => setReqForm({
+                ...reqForm,
+                items: [{ ...reqForm.items[0], productId: newValue ? newValue.id : '' }]
+              })}
+              getOptionLabel={(p) => `${p.code} - ${p.name}`}
+              isOptionEqualToValue={(option, value) => option.id === value.id}
+              filterOptions={(options, { inputValue }) => filterProductOptions(options, inputValue)}
+              noOptionsText="Nenhum produto encontrado"
+              renderOption={(props, p) => {
+                const { key, ...optionProps } = props;
+                return (
+                  <li key={key} {...optionProps}>
+                    <div className="flex flex-col py-0.5 w-full">
+                      <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+                        {p.code} - {p.name}
+                      </span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        {p.category} • Unidade: {p.unit}
+                      </span>
+                    </div>
+                  </li>
+                );
+              }}
+              renderInput={(params) => (
+                <TextField
+                  {...params}
+                  label="Selecione ou Digite o Produto"
+                  placeholder="Digite o nome, iniciais ou código SKU..."
+                  required={!reqForm.items[0].productId}
+                />
+              )}
+            />
 
             <TextField
               fullWidth

@@ -5,7 +5,7 @@ import {
 } from '@mui/material';
 import {
   Bell, Sun, Moon, LogOut, Building2, Shield,
-  Menu as MenuIcon, Layers, RefreshCw, Bot, HelpCircle, Settings
+  Menu as MenuIcon, RefreshCw, Bot, HelpCircle, Settings
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useApp } from '../context/AppContext';
@@ -78,8 +78,12 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleSidebar, onNavigateToTab
             </Tooltip>
 
             <Box className="flex items-center gap-3">
-              <Box className="w-10 h-10 rounded-xl bg-blue-600 flex items-center justify-center text-white font-black shadow-xs">
-                <AppIcon icon={Layers} size={22} className="text-white" />
+              <Box className="w-10 h-10 p-1 rounded-xl bg-white border border-slate-200 dark:border-slate-700 flex items-center justify-center shadow-xs overflow-hidden shrink-0">
+                <img
+                  src="/assets/aistudio/Gemini_Generated_Image_27fd2f11722f258e_cb516ac3.png"
+                  alt="AlmoxPlus"
+                  className="w-full h-full object-contain"
+                />
               </Box>
               <div className="hidden sm:block">
                 <Typography variant="h6" className="font-extrabold tracking-tight text-slate-900 dark:text-white leading-none text-base md:text-lg">
