@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
 import { dataService } from '../services/dataService';
 import { AppIcon } from './AppIcon';
 import { UserRole } from '../types';
+import { getUserInitials } from '../utils/userUtils';
 
 interface SidebarProps {
   currentTab: string;
@@ -125,7 +126,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, open 
         <Box className="mt-auto p-3.5 border-t border-slate-200 dark:border-slate-800 bg-white/60 dark:bg-slate-950/40">
           <Box className="flex items-center gap-2.5 mb-2">
             <Avatar className="w-8 h-8 text-xs font-bold bg-blue-600 text-white shadow-xs">
-              {currentUser?.name.charAt(0) || 'U'}
+              {getUserInitials(currentUser?.name)}
             </Avatar>
             <div className="overflow-hidden">
               <Typography variant="body2" className="font-bold text-xs text-slate-900 dark:text-slate-100 truncate">
@@ -144,7 +145,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab, open 
       ) : (
         <Box className="mt-auto py-3 text-center border-t border-slate-200 dark:border-slate-800">
           <Avatar className="w-8 h-8 mx-auto text-xs font-bold bg-blue-600 text-white shadow-xs">
-            {currentUser?.name.charAt(0) || 'U'}
+            {getUserInitials(currentUser?.name)}
           </Avatar>
         </Box>
       )}

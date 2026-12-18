@@ -10,11 +10,12 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { useApp } from '../context/AppContext';
 import { useThemeContext } from '../context/ThemeContext';
-import { Branch, UserRole } from '../types';
+import { Branch } from '../types';
 import { NotificationDrawer } from './NotificationDrawer';
 import { GlobalSearchBar } from './GlobalSearchBar';
 import { dataService } from '../services/dataService';
 import { AppIcon } from './AppIcon';
+import { getUserInitials } from '../utils/userUtils';
 
 interface NavbarProps {
   onToggleSidebar: () => void;
@@ -22,29 +23,33 @@ interface NavbarProps {
 }
 
 export const Navbar: React.FC<NavbarProps> = ({ onToggleSidebar, onNavigateToTab }) => {
-  const { currentUser, logout, switchRole } = useAuth();
+  const { currentUser, logout } = useAuth();
   const { selectedBranch, setSelectedBranch, refreshData } = useApp();
   const { mode, toggleTheme } = useThemeContext();
 
   const [userMenuAnchor, setUserMenuAnchor] = useState<null | HTMLElement>(null);
-  const [roleMenuAnchor, setRoleMenuAnchor] = useState<null | HTMLElement>(null);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
 
   const activeBranches = dataService.getBranches(true);
   const [helpDialogOpen, setHelpDialogOpen] = useState(false);
+
+  const handleSystemRefresh = async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+    try {
+      await dataService.pullStateFromCloud();
+    } finally {
+      refreshData();
+      setIsRefreshing(false);
+    }
+  };
 
   const notifications = dataService.getState().notifications;
   const unreadCount = notifications.filter(n => !n.read).length;
 
   const handleBranchChange = (event: any) => {
     setSelectedBranch(event.target.value as Branch | 'GLOBAL');
-    refreshData();
-  };
-
-  const handleQuickRoleChange = (role: UserRole, branch?: Branch) => {
-    switchRole(role, branch);
-    setRoleMenuAnchor(null);
-    setUserMenuAnchor(null);
     refreshData();
   };
 
@@ -137,9 +142,9 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleSidebar, onNavigateToTab
           {/* Right: Actions & User Profile */}
           <Box className="flex items-center gap-2 md:gap-3 shrink-0">
             {/* Quick Refresh */}
-            <Tooltip title="Atualizar dados do sistema">
-              <IconButton onClick={refreshData} className={buttonStyleClass}>
-                <AppIcon icon={RefreshCw} size={18} className="text-slate-600 dark:text-slate-300" />
+            <Tooltip title="Atualizar e sincronizar dados com a nuvem">
+              <IconButton onClick={handleSystemRefresh} disabled={isRefreshing} className={buttonStyleClass}>
+                <AppIcon icon={RefreshCw} size={18} className={`text-slate-600 dark:text-slate-300 ${isRefreshing ? 'animate-spin text-blue-600 dark:text-blue-400' : ''}`} />
               </IconButton>
             </Tooltip>
 
@@ -180,11 +185,10 @@ export const Navbar: React.FC<NavbarProps> = ({ onToggleSidebar, onNavigateToTab
                 className="flex items-center gap-2.5 cursor-pointer p-1.5 px-2 rounded-xl hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors duration-200 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800/80 shadow-xs"
                 onClick={(e) => setUserMenuAnchor(e.currentTarget)}
               >
-                <Avatar 
-                  src={currentUser.avatarUrl} 
-                  className="w-9 h-9 text-xs font-bold bg-white text-blue-600 border border-slate-200 dark:bg-slate-800 dark:text-blue-400 dark:border-slate-700 shadow-xs"
+                <Avatar
+                  className="w-9 h-9 text-xs font-bold bg-blue-600 text-white border border-blue-500/30 shadow-xs"
                 >
-                  {currentUser.name.charAt(0)}
+                  {getUserInitials(currentUser.name)}
                 </Avatar>
                 <div className="hidden lg:block text-left pr-1">
                   <Typography variant="body2" className="font-bold text-xs text-slate-700 dark:text-slate-200 leading-tight">

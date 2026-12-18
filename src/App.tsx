@@ -8,6 +8,8 @@ import { AppProvider } from './context/AppContext';
 import { Navbar } from './components/Navbar';
 import { Sidebar } from './components/Sidebar';
 import { FirstAccessModal } from './components/FirstAccessModal';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { CircularProgress, Typography } from '@mui/material';
 
 import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
@@ -25,9 +27,20 @@ import { Configuracoes } from './pages/Configuracoes';
 import { MeuPerfil } from './pages/MeuPerfil';
 
 const AppContent: React.FC = () => {
-  const { isAuthenticated, currentUser } = useAuth();
+  const { isAuthenticated, currentUser, authReady } = useAuth();
   const [currentTab, setCurrentTab] = useState('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
+
+  if (!authReady) {
+    return (
+      <Box className="min-h-screen bg-slate-900 flex flex-col items-center justify-center gap-3 p-4 text-white">
+        <CircularProgress size={32} color="primary" />
+        <Typography variant="body2" className="text-slate-300 font-medium text-xs">
+          Verificando sessão segura no Firebase...
+        </Typography>
+      </Box>
+    );
+  }
 
   if (!isAuthenticated) {
     return <Login />;
@@ -96,13 +109,15 @@ const AppContent: React.FC = () => {
 
 export function App() {
   return (
-    <ThemeContextProvider>
-      <AuthProvider>
-        <AppProvider>
-          <AppContent />
-        </AppProvider>
-      </AuthProvider>
-    </ThemeContextProvider>
+    <ErrorBoundary>
+      <ThemeContextProvider>
+        <AuthProvider>
+          <AppProvider>
+            <AppContent />
+          </AppProvider>
+        </AuthProvider>
+      </ThemeContextProvider>
+    </ErrorBoundary>
   );
 }
 

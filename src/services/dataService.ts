@@ -12,18 +12,22 @@ import {
   INITIAL_ASSETS, INITIAL_INVENTORIES, INITIAL_AUDIT_LOGS, 
   INITIAL_NOTIFICATIONS, INITIAL_SETTINGS, INITIAL_BRANCHES, DEFAULT_BUDGET_POLICY
 } from '../data/seedData';
-import { db } from '../lib/firebase';
-import { doc, getDoc, getDocFromServer, setDoc, onSnapshot } from 'firebase/firestore';
+import { auth, db } from '../lib/firebase';
+import { doc, getDoc, getDocFromServer, setDoc, deleteDoc, onSnapshot, serverTimestamp } from 'firebase/firestore';
+import { OperationType, handleFirestoreError, isPermissionDeniedError } from '../lib/firebaseErrors';
 
 const STORAGE_KEY = 'almoxplus_data_v2';
 const BACKUP_STORAGE_KEY = 'almoxplus_backups_v2';
 const LOCAL_UPDATED_AT_KEY = 'almoxplus_local_updated_at';
 const MODULE_TIMESTAMPS_KEY = 'almoxplus_module_timestamps';
 
-type ModuleKey = 'meta' | 'catalog' | 'movements' | 'inventories' | 'purchases' | 'assets' | 'logs';
-const ALL_MODULES: ModuleKey[] = ['meta', 'catalog', 'movements', 'inventories', 'purchases', 'assets', 'logs'];
+export const BOOTSTRAPPED_MASTER_EMAILS = ['zynecta@gmail.com', 'pccfontoura@gmail.com'];
+
+type ModuleKey = 'meta' | 'notifications' | 'catalog' | 'movements' | 'inventories' | 'purchases' | 'assets' | 'logs';
+const ALL_MODULES: ModuleKey[] = ['meta', 'notifications', 'catalog', 'movements', 'inventories', 'purchases', 'assets', 'logs'];
 const MODULE_DOC_IDS: Record<ModuleKey, string> = {
   meta: 'almoxplus_meta',
+  notifications: 'almoxplus_notifications',
   catalog: 'almoxplus_catalog',
   movements: 'almoxplus_movements',
   inventories: 'almoxplus_inventories',
@@ -74,9 +78,11 @@ class DataService {
   private isSyncingFromCloud: boolean = false;
   private cloudBootstrapped: boolean = false;
   private hasRealLocalState: boolean = false;
+  private hasPerModuleTimestamps: boolean = false;
   private lastLocalSaveTime: number = 0;
   private moduleTimestamps: Record<ModuleKey, number> = {
     meta: 0,
+    notifications: 0,
     catalog: 0,
     movements: 0,
     inventories: 0,
@@ -88,6 +94,9 @@ class DataService {
   private dirtyModules: Set<ModuleKey> = new Set();
   private cloudPushTimer: any = null;
   private isPushingToCloud: boolean = false;
+  private isBootstrappingCloud: boolean = false;
+  private unsubscribeCloudListeners: Array<() => void> = [];
+  private activeSessionUser: User | null = null;
   private cloudSyncStatus: {
     connected: boolean;
     lastSync: string | null;
@@ -107,7 +116,7 @@ class DataService {
     this.initBackupConfigInMemory();
     this.captureModuleBaselines();
     this.registerUnloadFlush();
-    this.initCloudSync();
+    void this.testConnection();
   }
 
   private loadMetaTimestamps() {
@@ -124,6 +133,7 @@ class DataService {
       if (modRaw) {
         const parsedMod = JSON.parse(modRaw);
         if (parsedMod && typeof parsedMod === 'object') {
+          this.hasPerModuleTimestamps = true;
           for (const mod of ALL_MODULES) {
             if (typeof parsedMod[mod] === 'number' && parsedMod[mod] > 0) {
               this.moduleTimestamps[mod] = parsedMod[mod];
@@ -133,6 +143,35 @@ class DataService {
       }
     } catch (e) {
       // ignore
+    }
+  }
+
+  private moduleHasData(mod: ModuleKey): boolean {
+    switch (mod) {
+      case 'meta':
+        return true;
+      case 'notifications':
+        return (this.state.notifications?.length || 0) > 0;
+      case 'catalog':
+        return (this.state.products?.length || 0) > 0;
+      case 'movements':
+        return (
+          (this.state.movements?.length || 0) > 0 ||
+          (this.state.transfers?.length || 0) > 0 ||
+          (this.state.requisitions?.length || 0) > 0
+        );
+      case 'inventories':
+        return (this.state.inventories?.length || 0) > 0;
+      case 'purchases':
+        return (
+          (this.state.purchaseRequests?.length || 0) > 0 ||
+          (this.state.purchaseOrders?.length || 0) > 0 ||
+          (this.state.costCenters?.length || 0) > 0
+        );
+      case 'assets':
+        return (this.state.assets?.length || 0) > 0;
+      case 'logs':
+        return (this.state.auditLogs?.length || 0) > 0;
     }
   }
 
@@ -286,25 +325,41 @@ class DataService {
     if (!parsed.users || !Array.isArray(parsed.users)) {
       parsed.users = [...INITIAL_USERS];
     }
+    parsed.users = parsed.users.map((u: any) => this.sanitizeUser(u));
+
     const zynectaIndex = parsed.users.findIndex((u: any) => u.email?.toLowerCase() === 'zynecta@gmail.com');
     if (zynectaIndex >= 0) {
       parsed.users[zynectaIndex].role = 'Master';
-      parsed.users[zynectaIndex].password = 'Zynecta@1973';
       parsed.users[zynectaIndex].active = true;
     } else {
       parsed.users.unshift({
         id: 'user-master-zynecta',
         name: 'Administrador Master',
         email: 'zynecta@gmail.com',
-        password: 'Zynecta@1973',
         role: 'Master',
         branch: 'SP',
         active: true,
         firstAccess: false,
         createdAt: '2025-01-01T08:00:00Z',
-        department: 'Diretoria Geral & TI',
-        phone: '(11) 98765-4321',
-        avatarUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&q=80&w=250'
+        department: 'Diretoria Geral & TI'
+      });
+    }
+
+    const ownerIndex = parsed.users.findIndex((u: any) => u.email?.toLowerCase() === 'pccfontoura@gmail.com');
+    if (ownerIndex >= 0) {
+      parsed.users[ownerIndex].role = 'Master';
+      parsed.users[ownerIndex].active = true;
+    } else {
+      parsed.users.push({
+        id: 'user-master-owner',
+        name: 'Paulo Fontoura',
+        email: 'pccfontoura@gmail.com',
+        role: 'Master',
+        branch: 'SP',
+        active: true,
+        firstAccess: false,
+        createdAt: '2025-01-01T08:00:00Z',
+        department: 'Diretoria & Administração'
       });
     }
 
@@ -458,14 +513,33 @@ class DataService {
     }
   }
 
+  private sanitizeUser(raw: any): User {
+    const { password: _removedPassword, ...rest } = raw || {};
+    return {
+      ...rest,
+      id: rest.id || `user-${Date.now()}`,
+      name: (rest.name || 'Usuário ERP').trim(),
+      email: (rest.email || '').trim().toLowerCase(),
+      role: rest.role || 'Regular',
+      branch: rest.branch || 'SP',
+      active: rest.active ?? true,
+      firstAccess: false,
+      isFirstAccess: false,
+      createdAt: rest.createdAt || new Date().toISOString()
+    } as User;
+  }
+
   private getModulePayload(mod: ModuleKey, s: AppState = this.state): Record<string, any> {
     switch (mod) {
       case 'meta':
         return {
           branches: s.branches || [],
-          users: s.users || [],
+          users: (s.users || []).map(u => this.sanitizeUser(u)),
           settings: s.settings || INITIAL_SETTINGS,
-          backupConfig: s.backupConfig || DEFAULT_BACKUP_CONFIG,
+          backupConfig: s.backupConfig || DEFAULT_BACKUP_CONFIG
+        };
+      case 'notifications':
+        return {
           notifications: (s.notifications || []).slice(0, 60)
         };
       case 'catalog':
@@ -504,9 +578,20 @@ class DataService {
     switch (mod) {
       case 'meta':
         if (Array.isArray(data.branches) && data.branches.length > 0) this.state.branches = data.branches;
-        if (Array.isArray(data.users) && data.users.length > 0) this.state.users = data.users;
+        if (Array.isArray(data.users) && data.users.length > 0) {
+          this.state.users = data.users.map((u: any) => this.sanitizeUser(u));
+        }
         if (data.settings) this.state.settings = data.settings;
         if (data.backupConfig) this.state.backupConfig = data.backupConfig;
+        if (
+          Array.isArray(data.notifications) &&
+          (!this.state.notifications || this.state.notifications.length === 0) &&
+          !this.moduleTimestamps.notifications
+        ) {
+          this.state.notifications = data.notifications;
+        }
+        break;
+      case 'notifications':
         if (Array.isArray(data.notifications)) this.state.notifications = data.notifications;
         break;
       case 'catalog':
@@ -575,13 +660,24 @@ class DataService {
   }
 
   public saveState(newState?: AppState, skipCloudPush = false) {
-    if (newState) {
-      const { backupSnapshots, ...clean } = newState as any;
-      this.state = { ...clean };
-    } else {
-      const { backupSnapshots, ...clean } = this.state as any;
-      this.state = { ...clean };
-    }
+    const source = newState ? (newState as any) : (this.state as any);
+    const { backupSnapshots, ...clean } = source;
+    this.state = {
+      ...clean,
+      branches: Array.isArray(clean.branches) ? [...clean.branches] : [],
+      products: Array.isArray(clean.products) ? [...clean.products] : [],
+      users: Array.isArray(clean.users) ? clean.users.map((u: any) => this.sanitizeUser(u)) : [],
+      movements: Array.isArray(clean.movements) ? [...clean.movements] : [],
+      transfers: Array.isArray(clean.transfers) ? [...clean.transfers] : [],
+      requisitions: Array.isArray(clean.requisitions) ? [...clean.requisitions] : [],
+      purchaseRequests: Array.isArray(clean.purchaseRequests) ? [...clean.purchaseRequests] : [],
+      purchaseOrders: Array.isArray(clean.purchaseOrders) ? [...clean.purchaseOrders] : [],
+      assets: Array.isArray(clean.assets) ? [...clean.assets] : [],
+      inventories: Array.isArray(clean.inventories) ? [...clean.inventories] : [],
+      costCenters: Array.isArray(clean.costCenters) ? [...clean.costCenters] : [],
+      auditLogs: Array.isArray(clean.auditLogs) ? [...clean.auditLogs] : [],
+      notifications: Array.isArray(clean.notifications) ? [...clean.notifications] : []
+    };
 
     const now = Date.now();
     if (!this.isSyncingFromCloud) {
@@ -607,7 +703,15 @@ class DataService {
     this.persistCoreStateToLocalStorage();
     this.notifyListeners();
 
-    if (!skipCloudPush && !this.isSyncingFromCloud && this.cloudBootstrapped && typeof window !== 'undefined' && this.dirtyModules.size > 0) {
+    if (
+      !skipCloudPush &&
+      !this.isSyncingFromCloud &&
+      this.cloudBootstrapped &&
+      auth.currentUser &&
+      this.activeSessionUser?.role !== 'Visitante' &&
+      typeof window !== 'undefined' &&
+      this.dirtyModules.size > 0
+    ) {
       if (this.cloudPushTimer) {
         clearTimeout(this.cloudPushTimer);
       }
@@ -621,7 +725,188 @@ class DataService {
   // SINCRONIZAÇÃO EM NUVEM SHARDED (MULTI-COMPUTADOR E ZERO PERDA DE DADOS)
   // ==========================================
 
+  public toAccessId(email: string): string {
+    return (email || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_');
+  }
+
+  public isBootstrappedMasterEmail(email: string): boolean {
+    return BOOTSTRAPPED_MASTER_EMAILS.includes((email || '').trim().toLowerCase());
+  }
+
+  public setActiveSessionUser(user: User | null) {
+    this.activeSessionUser = user ? this.sanitizeUser(user) : null;
+  }
+
+  private async testConnection(): Promise<void> {
+    if (typeof window === 'undefined') return;
+    try {
+      await getDocFromServer(doc(db, 'test', 'connection'));
+    } catch (connErr: any) {
+      if (connErr?.message?.includes('the client is offline')) {
+        console.error('Por favor, verifique sua conexão e configuração do Firebase.');
+      }
+    }
+  }
+
+  public async syncErpAccessDoc(targetUser: User, actorEmail?: string): Promise<void> {
+    if (!auth.currentUser) return;
+    const cleanEmail = (targetUser.email || '').trim().toLowerCase();
+    if (!cleanEmail) return;
+    const accessId = this.toAccessId(cleanEmail);
+    const docPath = `erp_access/${accessId}`;
+    try {
+      await setDoc(doc(db, 'erp_access', accessId), {
+        email: cleanEmail,
+        name: (targetUser.name || cleanEmail).trim().slice(0, 120),
+        role: targetUser.role,
+        branch: (targetUser.branch || 'SP').trim().slice(0, 20),
+        active: Boolean(targetUser.active),
+        updatedAt: serverTimestamp(),
+        updatedBy: (actorEmail || auth.currentUser.email || cleanEmail).trim().toLowerCase().slice(0, 128)
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, docPath);
+    }
+  }
+
+  public async deleteErpAccessDoc(email: string): Promise<void> {
+    if (!auth.currentUser) return;
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!cleanEmail || this.isBootstrappedMasterEmail(cleanEmail)) return;
+    const accessId = this.toAccessId(cleanEmail);
+    const docPath = `erp_access/${accessId}`;
+    const accessRef = doc(db, 'erp_access', accessId);
+    try {
+      const snap = await getDoc(accessRef);
+      if (!snap.exists()) return;
+      await deleteDoc(accessRef);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, docPath);
+    }
+  }
+
+  public async resolveAuthorizedGoogleUser(
+    email: string,
+    displayName?: string | null,
+    photoURL?: string | null
+  ): Promise<User | null> {
+    const cleanEmail = (email || '').trim().toLowerCase();
+    if (!cleanEmail || !auth.currentUser) return null;
+
+    const accessId = this.toAccessId(cleanEmail);
+    const accessRef = doc(db, 'erp_access', accessId);
+    let accessData: any = null;
+
+    try {
+      const snap = await getDocFromServer(accessRef).catch((err) => {
+        if (isPermissionDeniedError(err)) {
+          throw err;
+        }
+        return getDoc(accessRef);
+      });
+      if (snap.exists()) {
+        accessData = snap.data();
+      }
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        handleFirestoreError(err, OperationType.GET, `erp_access/${accessId}`);
+      }
+      throw err;
+    }
+
+    if (accessData) {
+      if (accessData.active !== true) {
+        return null;
+      }
+      const existing = this.state.users.find(u => u.email.toLowerCase() === cleanEmail);
+      const resolved = this.sanitizeUser({
+        ...(existing || {}),
+        id: existing?.id || `user-${accessId}`,
+        name: accessData.name || existing?.name || displayName || cleanEmail,
+        email: cleanEmail,
+        role: accessData.role || existing?.role || 'Regular',
+        branch: accessData.branch || existing?.branch || 'SP',
+        active: true,
+        avatarUrl: existing?.avatarUrl || photoURL || undefined
+      });
+      this.setActiveSessionUser(resolved);
+      return resolved;
+    }
+
+    if (this.isBootstrappedMasterEmail(cleanEmail)) {
+      const existing = this.state.users.find(u => u.email.toLowerCase() === cleanEmail);
+      const masterUser = this.sanitizeUser({
+        ...(existing || {}),
+        id: existing?.id || (cleanEmail === 'zynecta@gmail.com' ? 'user-master-zynecta' : 'user-master-owner'),
+        name: existing?.name || displayName || 'Administrador Master',
+        email: cleanEmail,
+        role: 'Master',
+        branch: existing?.branch || 'SP',
+        active: true,
+        department: existing?.department || 'Diretoria Geral & TI',
+        avatarUrl: existing?.avatarUrl || photoURL || undefined
+      });
+
+      if (!existing) {
+        this.state.users.unshift(masterUser);
+      }
+      await this.syncErpAccessDoc(masterUser, cleanEmail);
+      this.setActiveSessionUser(masterUser);
+      return masterUser;
+    }
+
+    return null;
+  }
+
+  private async backfillErpAccessDirectory(): Promise<void> {
+    if (!auth.currentUser || !this.activeSessionUser) return;
+    if (this.activeSessionUser.role !== 'Master' && this.activeSessionUser.role !== 'Gestor') return;
+
+    const DEMO_EMAILS = new Set([
+      'admin@almoxplus.com.br',
+      'juliana.rj@almoxplus.com.br',
+      'marcos.sjrp@almoxplus.com.br',
+      'fernanda.sp@almoxplus.com.br',
+      'rodrigo.bsb@almoxplus.com.br',
+      'lucas.almoxarife@almoxplus.com.br',
+      'mariana.compras@almoxplus.com.br',
+      'roberto.gestor@almoxplus.com.br',
+      'patricia.auditoria@almoxplus.com.br'
+    ]);
+
+    const actorEmail = (auth.currentUser.email || this.activeSessionUser.email || '').toLowerCase();
+    for (const u of this.state.users) {
+      const cleanEmail = (u.email || '').trim().toLowerCase();
+      if (!cleanEmail || DEMO_EMAILS.has(cleanEmail)) continue;
+      if (this.activeSessionUser.role === 'Gestor' && u.role === 'Master') continue;
+
+      const accessId = this.toAccessId(cleanEmail);
+      try {
+        const existingSnap = await getDoc(doc(db, 'erp_access', accessId));
+        if (!existingSnap.exists()) {
+          await this.syncErpAccessDoc(u, actorEmail);
+        }
+      } catch (err) {
+        console.warn(`Não foi possível sincronizar acesso de ${cleanEmail}:`, err);
+      }
+    }
+  }
+
+  private canWriteModule(mod: ModuleKey): boolean {
+    if (!auth.currentUser || !this.activeSessionUser) return false;
+    if (!this.activeSessionUser.active) return false;
+    if (this.activeSessionUser.role === 'Visitante') return false;
+    if (mod === 'meta') {
+      return this.activeSessionUser.role === 'Master' || this.activeSessionUser.role === 'Gestor';
+    }
+    return true;
+  }
+
   private async writeModuleToCloud(mod: ModuleKey, overrideTs?: number): Promise<boolean> {
+    if (!this.canWriteModule(mod)) {
+      return false;
+    }
+
     const docId = MODULE_DOC_IDS[mod];
     const ts = overrideTs || this.moduleTimestamps[mod] || Date.now();
     const iso = new Date(ts).toISOString();
@@ -630,34 +915,38 @@ class DataService {
     const jsonStr = JSON.stringify(cleanPayload);
     const byteSize = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(jsonStr).length : jsonStr.length * 2;
 
-    if (byteSize <= 700_000) {
-      await setDoc(doc(db, 'erp_state', docId), {
-        data: cleanPayload,
-        chunked: false,
-        updatedAt: iso,
-        updatedAtMs: ts,
-        version: 'v2_sharded'
-      });
-    } else {
-      // Auto-chunking para catálogos/movimentações enormes (>700KB), evitando limite de 1MB do Firestore
-      const CHUNK_SIZE = 500_000;
-      const chunkCount = Math.ceil(jsonStr.length / CHUNK_SIZE);
-      for (let i = 0; i < chunkCount; i++) {
-        const slice = jsonStr.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-        await setDoc(doc(db, 'erp_state', `${docId}_c_${i}`), {
-          index: i,
-          chunk: slice,
+    try {
+      if (byteSize <= 700_000) {
+        await setDoc(doc(db, 'erp_state', docId), {
+          data: cleanPayload,
+          chunked: false,
           updatedAt: iso,
-          updatedAtMs: ts
+          updatedAtMs: ts,
+          version: 'v2_sharded'
+        });
+      } else {
+        // Auto-chunking para catálogos/movimentações enormes (>700KB), evitando limite de 1MB do Firestore
+        const CHUNK_SIZE = 500_000;
+        const chunkCount = Math.ceil(jsonStr.length / CHUNK_SIZE);
+        for (let i = 0; i < chunkCount; i++) {
+          const slice = jsonStr.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+          await setDoc(doc(db, 'erp_state', `${docId}_c_${i}`), {
+            index: i,
+            chunk: slice,
+            updatedAt: iso,
+            updatedAtMs: ts
+          });
+        }
+        await setDoc(doc(db, 'erp_state', docId), {
+          chunked: true,
+          chunkCount,
+          updatedAt: iso,
+          updatedAtMs: ts,
+          version: 'v2_sharded'
         });
       }
-      await setDoc(doc(db, 'erp_state', docId), {
-        chunked: true,
-        chunkCount,
-        updatedAt: iso,
-        updatedAtMs: ts,
-        version: 'v2_sharded'
-      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, `erp_state/${docId}`);
     }
 
     this.moduleTimestamps[mod] = ts;
@@ -665,9 +954,18 @@ class DataService {
   }
 
   private async readModuleFromCloud(mod: ModuleKey, requireServer = false): Promise<{ data: any; updatedAtMs: number } | null> {
+    if (!auth.currentUser) return null;
     const docId = MODULE_DOC_IDS[mod];
     const ref = doc(db, 'erp_state', docId);
-    const snap = requireServer ? await getDocFromServer(ref) : await getDoc(ref);
+    let snap;
+    try {
+      snap = requireServer ? await getDocFromServer(ref) : await getDoc(ref);
+    } catch (err) {
+      if (isPermissionDeniedError(err)) {
+        handleFirestoreError(err, OperationType.GET, `erp_state/${docId}`);
+      }
+      throw err;
+    }
     if (!snap.exists()) return null;
 
     const docData = snap.data();
@@ -684,6 +982,12 @@ class DataService {
         chunkPromises.push(
           (requireServer ? getDocFromServer(cRef) : getDoc(cRef))
             .then(cSnap => (cSnap.exists() ? (cSnap.data()?.chunk || '') : ''))
+            .catch(err => {
+              if (isPermissionDeniedError(err)) {
+                handleFirestoreError(err, OperationType.GET, `erp_state/${docId}_c_${i}`);
+              }
+              throw err;
+            })
         );
       }
       const chunks = await Promise.all(chunkPromises);
@@ -705,9 +1009,13 @@ class DataService {
       clearTimeout(this.cloudPushTimer);
       this.cloudPushTimer = null;
     }
+    if (!auth.currentUser || this.activeSessionUser?.role === 'Visitante') {
+      return false;
+    }
     if (this.dirtyModules.size === 0) return true;
-    const toPush = Array.from(this.dirtyModules);
-    this.dirtyModules.clear();
+    const toPush = Array.from(this.dirtyModules).filter(mod => this.canWriteModule(mod));
+    toPush.forEach(mod => this.dirtyModules.delete(mod));
+    if (toPush.length === 0) return true;
 
     try {
       await Promise.all(toPush.map(mod => this.writeModuleToCloud(mod)));
@@ -728,21 +1036,47 @@ class DataService {
     }
   }
 
-  private initCloudSync() {
-    if (typeof window === 'undefined') return;
-    this.bootstrapFromCloud();
+  public async startAuthenticatedSync(sessionUser?: User): Promise<void> {
+    if (typeof window === 'undefined' || !auth.currentUser) return;
+    if (sessionUser) {
+      this.setActiveSessionUser(sessionUser);
+    }
+    if (this.isBootstrappingCloud) return;
+    this.stopCloudSync();
+    this.isBootstrappingCloud = true;
+    try {
+      await this.bootstrapFromCloud();
+      await this.backfillErpAccessDirectory();
+    } finally {
+      this.isBootstrappingCloud = false;
+    }
+  }
+
+  public stopCloudSync(): void {
+    if (this.cloudPushTimer) {
+      clearTimeout(this.cloudPushTimer);
+      this.cloudPushTimer = null;
+    }
+    this.unsubscribeCloudListeners.forEach(unsub => {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    });
+    this.unsubscribeCloudListeners = [];
+    this.cloudBootstrapped = false;
+    this.activeSessionUser = null;
+    this.cloudSyncStatus = {
+      ...this.cloudSyncStatus,
+      connected: false
+    };
   }
 
   private async bootstrapFromCloud() {
+    if (!auth.currentUser) return;
     try {
-      // Validação obrigatória de conectividade inicial com servidor Firestore
-      try {
-        await getDocFromServer(doc(db, 'test', 'connection'));
-      } catch (connErr: any) {
-        if (connErr?.message?.includes('the client is offline')) {
-          console.error('Por favor, verifique sua conexão e configuração do Firebase.');
-        }
-      }
+      await this.testConnection();
 
       const metaCheck = await this.readModuleFromCloud('meta', true);
       let appliedFromCloud = false;
@@ -759,7 +1093,12 @@ class DataService {
 
         this.isSyncingFromCloud = true;
         for (const { mod, res } of results) {
-          const localTs = this.hasRealLocalState ? (this.moduleTimestamps[mod] || this.lastLocalSaveTime || 0) : 0;
+          const explicitModTs = this.moduleTimestamps[mod] || 0;
+          const localTs = this.hasRealLocalState
+            ? (explicitModTs > 0
+                ? explicitModTs
+                : (!this.hasPerModuleTimestamps && this.moduleHasData(mod) ? (this.lastLocalSaveTime || 0) : 0))
+            : 0;
           if (res && res.data) {
             if (!this.hasRealLocalState || res.updatedAtMs > localTs) {
               this.applyModulePayload(mod, res.data);
@@ -768,7 +1107,7 @@ class DataService {
             } else if (localTs > res.updatedAtMs) {
               modulesToPush.add(mod);
             }
-          } else if (this.hasRealLocalState && !this.dirtyModules.has(mod)) {
+          } else if (this.hasRealLocalState && !this.dirtyModules.has(mod) && (explicitModTs > 0 || this.moduleHasData(mod))) {
             modulesToPush.add(mod);
           }
         }
@@ -831,8 +1170,11 @@ class DataService {
       }
 
       if (modulesToPush.size > 0) {
-        await Promise.all(Array.from(modulesToPush).map(m => this.writeModuleToCloud(m, this.moduleTimestamps[m] || undefined)));
-        this.persistMetaTimestamps();
+        const writableModules = Array.from(modulesToPush).filter(m => this.canWriteModule(m));
+        if (writableModules.length > 0) {
+          await Promise.all(writableModules.map(m => this.writeModuleToCloud(m, this.moduleTimestamps[m] || undefined)));
+          this.persistMetaTimestamps();
+        }
       }
 
       this.cloudBootstrapped = true;
@@ -855,16 +1197,28 @@ class DataService {
       console.warn('Falha ao inicializar sincronização em nuvem:', err.message);
       this.cloudSyncStatus.connected = false;
       this.cloudSyncStatus.error = err.message;
-      this.cloudBootstrapped = true;
-      this.attachModuleListeners();
+      if (!isPermissionDeniedError(err) && auth.currentUser) {
+        this.cloudBootstrapped = true;
+        this.attachModuleListeners();
+      }
     }
   }
 
   private attachModuleListeners() {
+    if (!auth.currentUser) return;
+    this.unsubscribeCloudListeners.forEach(unsub => {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    });
+    this.unsubscribeCloudListeners = [];
+
     for (const mod of ALL_MODULES) {
       const ref = doc(db, 'erp_state', MODULE_DOC_IDS[mod]);
-      onSnapshot(ref, async (snapshot) => {
-        if (!this.cloudBootstrapped) return;
+      const unsub = onSnapshot(ref, async (snapshot) => {
+        if (!this.cloudBootstrapped || !auth.currentUser) return;
         if (snapshot.metadata && snapshot.metadata.hasPendingWrites) return;
         if (!snapshot.exists()) return;
 
@@ -916,7 +1270,15 @@ class DataService {
         console.warn(`Firestore onSnapshot listener (${mod}):`, error.message);
         this.cloudSyncStatus.connected = false;
         this.cloudSyncStatus.error = error.message;
+        if (isPermissionDeniedError(error)) {
+          try {
+            handleFirestoreError(error, OperationType.GET, `erp_state/${MODULE_DOC_IDS[mod]}`);
+          } catch {
+            // logged cleanly
+          }
+        }
       });
+      this.unsubscribeCloudListeners.push(unsub);
     }
   }
 
@@ -938,8 +1300,8 @@ class DataService {
   }
 
   public async pushStateToCloud(): Promise<boolean> {
-    if (this.isPushingToCloud) {
-      return true;
+    if (this.isPushingToCloud || !auth.currentUser || this.activeSessionUser?.role === 'Visitante') {
+      return false;
     }
     this.isPushingToCloud = true;
     try {
@@ -948,8 +1310,9 @@ class DataService {
         this.cloudPushTimer = null;
       }
 
-      const modulesToSend = this.dirtyModules.size > 0 ? Array.from(this.dirtyModules) : ALL_MODULES;
-      this.dirtyModules.clear();
+      const rawModules = this.dirtyModules.size > 0 ? Array.from(this.dirtyModules) : ALL_MODULES;
+      const modulesToSend = rawModules.filter(mod => this.canWriteModule(mod));
+      modulesToSend.forEach(mod => this.dirtyModules.delete(mod));
 
       const nowMs = Date.now();
       await Promise.all(
@@ -978,6 +1341,7 @@ class DataService {
   }
 
   public async pullStateFromCloud(): Promise<boolean> {
+    if (!auth.currentUser) return false;
     try {
       const metaCheck = await this.readModuleFromCloud('meta', true);
       if (metaCheck) {
@@ -1216,14 +1580,28 @@ class DataService {
       'patricia.auditoria@almoxplus.com.br'
     ];
 
+    const removedUsers = this.state.users.filter(u => {
+      const emailLower = (u.email || '').toLowerCase().trim();
+      const isMasterTitular = this.isBootstrappedMasterEmail(emailLower) || u.id === 'user-master-zynecta';
+      const isCurrentMaster = u.id === currentUser.id;
+      const isDemo = DEMO_EMAILS.includes(emailLower) || u.id.startsWith('user-comprador') || u.id.startsWith('user-almoxarife') || u.id.startsWith('user-gestor') || u.id.startsWith('user-visitor') || u.id.startsWith('user-master-1');
+      return !(isMasterTitular || isCurrentMaster || !isDemo);
+    });
+
     const initialCount = this.state.users.length;
     this.state.users = this.state.users.filter(u => {
       const emailLower = (u.email || '').toLowerCase().trim();
-      const isMasterTitular = emailLower === 'zynecta@gmail.com' || u.id === 'user-master-zynecta';
+      const isMasterTitular = this.isBootstrappedMasterEmail(emailLower) || u.id === 'user-master-zynecta';
       const isCurrentMaster = u.id === currentUser.id;
       const isDemo = DEMO_EMAILS.includes(emailLower) || u.id.startsWith('user-comprador') || u.id.startsWith('user-almoxarife') || u.id.startsWith('user-gestor') || u.id.startsWith('user-visitor') || u.id.startsWith('user-master-1');
       return isMasterTitular || isCurrentMaster || !isDemo;
     });
+
+    for (const removed of removedUsers) {
+      if (removed.email) {
+        void this.deleteErpAccessDoc(removed.email).catch(err => console.warn('Falha ao limpar acesso:', err));
+      }
+    }
 
     const removedCount = initialCount - this.state.users.length;
     this.logAudit(
@@ -1285,14 +1663,13 @@ class DataService {
     const initialUserCount = this.state.users.length;
     this.state.users = this.state.users.filter(u => {
       const emailLower = (u.email || '').toLowerCase().trim();
-      const isMasterTitular = emailLower === 'zynecta@gmail.com' || u.id === 'user-master-zynecta';
+      const isMasterTitular = this.isBootstrappedMasterEmail(emailLower) || u.id === 'user-master-zynecta';
       const isDemo = DEMO_EMAILS.includes(emailLower) ||
         u.id.startsWith('user-comprador') ||
         u.id.startsWith('user-almoxarife') ||
         u.id.startsWith('user-gestor') ||
         u.id.startsWith('user-visitor') ||
-        u.id.startsWith('user-master-1') ||
-        (emailLower.endsWith('@almoxplus.com.br') && !isMasterTitular);
+        u.id.startsWith('user-master-1');
       return isMasterTitular || !isDemo;
     });
     if (this.state.users.length !== initialUserCount) {
@@ -2857,9 +3234,28 @@ class DataService {
       totalDivergenceValue: 0
     };
 
-    this.state.inventories.unshift(audit);
-    this.logAudit(currentUser, 'INVENTARIAR', 'Inventário', `Iniciado inventário físico ${audit.code} na unidade ${branch} (Categoria: ${category}).`, null, JSON.stringify(audit), branch);
+    this.state.inventories = [audit, ...this.state.inventories];
+    this.logAudit(
+      currentUser,
+      'INVENTARIAR',
+      'Inventário',
+      `Iniciado inventário físico ${audit.code} na unidade ${branch} (Categoria: ${category}).`,
+      null,
+      JSON.stringify({
+        code: audit.code,
+        title: audit.title,
+        branch: audit.branch,
+        category: audit.category,
+        itemsCount: audit.items.length
+      }),
+      branch
+    );
     this.saveState();
+    if (this.cloudBootstrapped && typeof window !== 'undefined') {
+      this.pushDirtyModulesToCloud().catch(err =>
+        console.warn('Falha no flush imediato ao criar campanha de inventário:', err)
+      );
+    }
     return audit;
   }
 
@@ -2868,13 +3264,13 @@ class DataService {
     countedItems: { productId: string; countedQuantity: number; notes?: string }[],
     currentUser: User
   ): InventoryAudit {
-    const audit = this.state.inventories.find(i => i.id === auditId);
-    if (!audit) throw new Error('Inventário não encontrado.');
+    const existingAudit = this.state.inventories.find(i => i.id === auditId);
+    if (!existingAudit) throw new Error('Inventário não encontrado.');
 
     let totalDivCount = 0;
     let totalDivVal = 0;
 
-    audit.items = audit.items.map(item => {
+    const updatedItems = existingAudit.items.map(item => {
       const match = countedItems.find(c => c.productId === item.productId || c.productId === item.productCode);
       if (match) {
         const counted = Number(match.countedQuantity) >= 0 ? Number(match.countedQuantity) : 0;
@@ -2894,14 +3290,26 @@ class DataService {
           notes: match.notes !== undefined ? match.notes : item.notes
         };
       }
+      if (item.divergence !== 0) totalDivCount++;
+      totalDivVal += item.divergenceValue || 0;
       return item;
     });
 
-    audit.totalDivergenceCount = totalDivCount;
-    audit.totalDivergenceValue = totalDivVal;
+    const updatedAudit: InventoryAudit = {
+      ...existingAudit,
+      items: updatedItems,
+      totalDivergenceCount: totalDivCount,
+      totalDivergenceValue: totalDivVal
+    };
+    this.state.inventories = this.state.inventories.map(i => (i.id === auditId ? updatedAudit : i));
 
     this.saveState();
-    return audit;
+    if (this.cloudBootstrapped && typeof window !== 'undefined') {
+      this.pushDirtyModulesToCloud().catch(err =>
+        console.warn('Falha no flush imediato ao salvar contagem:', err)
+      );
+    }
+    return updatedAudit;
   }
 
   public reopenInventory(auditId: string, currentUser: User): InventoryAudit {
@@ -2909,34 +3317,43 @@ class DataService {
       throw new Error('Perfil Visitante não pode reabrir inventário.');
     }
 
-    const audit = this.state.inventories.find(i => i.id === auditId);
-    if (!audit) throw new Error('Inventário não encontrado.');
+    const existingAudit = this.state.inventories.find(i => i.id === auditId);
+    if (!existingAudit) throw new Error('Inventário não encontrado.');
 
-    audit.status = 'EM_ANDAMENTO';
-    audit.reconciledAt = undefined;
-    audit.reconciledBy = undefined;
-    audit.finishedAt = undefined;
+    const reopenedAudit: InventoryAudit = {
+      ...existingAudit,
+      status: 'EM_ANDAMENTO',
+      reconciledAt: undefined,
+      reconciledBy: undefined,
+      finishedAt: undefined
+    };
+    this.state.inventories = this.state.inventories.map(i => (i.id === auditId ? reopenedAudit : i));
 
     this.logAudit(
       currentUser,
       'EDITAR',
       'Inventário',
-      `Inventário ${audit.code} (${audit.title}) reaberto para recontagem física e ajuste de saldos na unidade ${audit.branch}.`,
+      `Inventário ${reopenedAudit.code} (${reopenedAudit.title}) reaberto para recontagem física e ajuste de saldos na unidade ${reopenedAudit.branch}.`,
       null,
       null,
-      audit.branch
+      reopenedAudit.branch
     );
 
     this.notify(
       'Inventário Reaberto para Correção',
-      `O inventário ${audit.code} foi reaberto por ${currentUser.name} para revisão de contagens.`,
+      `O inventário ${reopenedAudit.code} foi reaberto por ${currentUser.name} para revisão de contagens.`,
       'INFO',
-      audit.branch,
+      reopenedAudit.branch,
       'Inventario'
     );
 
     this.saveState();
-    return audit;
+    if (this.cloudBootstrapped && typeof window !== 'undefined') {
+      this.pushDirtyModulesToCloud().catch(err =>
+        console.warn('Falha no flush imediato ao reabrir inventário:', err)
+      );
+    }
+    return reopenedAudit;
   }
 
   public reconcileInventory(
@@ -3043,12 +3460,14 @@ class DataService {
     audit.finishedAt = new Date().toISOString();
     audit.reconciledAt = new Date().toISOString();
     audit.reconciledBy = currentUser.name;
+    const updatedAudit: InventoryAudit = { ...audit };
+    this.state.inventories = this.state.inventories.map(i => (i.id === auditId ? updatedAudit : i));
 
     this.logAudit(
       currentUser,
       'INVENTARIAR',
       'Inventário',
-      `Reconciliação do inventário ${audit.code} finalizada na unidade ${branchKey}. ${audit.items.length} itens conferidos e saldos de estoque aplicados.`,
+      `Reconciliação do inventário ${updatedAudit.code} finalizada na unidade ${branchKey}. ${updatedAudit.items.length} itens conferidos e saldos de estoque aplicados.`,
       null,
       null,
       branchKey
@@ -3056,7 +3475,7 @@ class DataService {
 
     this.notify(
       'Inventário Reconciliado com Sucesso',
-      `O inventário ${audit.code} (${audit.title}) foi reconciliado por ${currentUser.name}. Estoque atualizado para ${audit.items.length} itens na unidade ${branchKey}.`,
+      `O inventário ${updatedAudit.code} (${updatedAudit.title}) foi reconciliado por ${currentUser.name}. Estoque atualizado para ${updatedAudit.items.length} itens na unidade ${branchKey}.`,
       'SUCCESS',
       branchKey,
       'Inventario'
@@ -3078,7 +3497,7 @@ class DataService {
       }
     }
 
-    return audit;
+    return updatedAudit;
   }
 
   // --- REPLICATE INVENTORY TO ANOTHER BRANCH ---
@@ -3156,20 +3575,25 @@ class DataService {
       throw new Error('Apenas usuários com perfil Master ou Gestor podem gerenciar os usuários do sistema.');
     }
 
-    if (!userData.name || !userData.name.trim()) {
-      throw new Error('O nome do usuário é obrigatório.');
+    const cleanName = (userData.name || '').trim();
+    if (cleanName.length < 2 || cleanName.length > 120) {
+      throw new Error('O nome completo do usuário deve ter entre 2 e 120 caracteres.');
     }
-    if (!userData.email || !userData.email.trim()) {
-      throw new Error('O e-mail corporativo é obrigatório.');
+    const cleanEmailInput = (userData.email || '').trim().toLowerCase();
+    if (cleanEmailInput.length < 5 || cleanEmailInput.length > 128 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmailInput)) {
+      throw new Error('Informe um e-mail corporativo válido (ex: colaborador@empresa.com).');
+    }
+    const cleanBranch = (userData.branch || 'SP').trim();
+    if (!/^[A-Za-z0-9_-]{2,20}$/.test(cleanBranch)) {
+      throw new Error('A unidade principal selecionada possui código inválido.');
     }
 
-    const existingIndex = userData.id 
+    const existingIndex = userData.id
       ? this.state.users.findIndex(u => u.id === userData.id)
       : -1;
 
     // Regra Estrita de Proteção do Master Titular:
-    // Nenhum outro usuário (seja Gestor ou outro usuário Master) pode ver credenciais ou editar o Master Titular
-    const isTargetMasterTitular = 
+    const isTargetMasterTitular =
       (userData.email && userData.email.trim().toLowerCase() === 'zynecta@gmail.com') ||
       (existingIndex !== -1 && this.state.users[existingIndex].email?.toLowerCase() === 'zynecta@gmail.com') ||
       (userData.id === 'user-master-zynecta');
@@ -3177,26 +3601,29 @@ class DataService {
     const isCurrentTitular = currentUser.email?.toLowerCase() === 'zynecta@gmail.com' || currentUser.id === 'user-master-zynecta';
 
     if (isTargetMasterTitular && !isCurrentTitular) {
-      throw new Error('Acesso Negado: As credenciais e permissões do Master Titular são confidenciais e inalteráveis por outros administradores.');
+      throw new Error('Acesso Negado: As permissões do Master Titular são confidenciais e inalteráveis por outros administradores.');
     }
 
-    // Gestores não podem conceder perfil Master a outros usuários
-    if (currentUser.role === 'Gestor' && userData.role === 'Master') {
-      throw new Error('Usuários com perfil Gestor não possuem alçada para conceder o perfil Master.');
+    // Gestores não podem conceder perfil Master nem alterar usuários Master
+    if (currentUser.role === 'Gestor' && (userData.role === 'Master' || (existingIndex !== -1 && this.state.users[existingIndex].role === 'Master'))) {
+      throw new Error('Usuários com perfil Gestor não possuem alçada para gerenciar perfis Master.');
     }
 
     let user: User;
 
     if (existingIndex !== -1) {
-      user = { 
-        ...this.state.users[existingIndex], 
+      const previousEmail = this.state.users[existingIndex].email?.trim().toLowerCase();
+      user = this.sanitizeUser({
+        ...this.state.users[existingIndex],
         ...userData,
         name: userData.name.trim(),
-        email: userData.email.trim().toLowerCase(),
-        password: userData.password ? userData.password.trim() : (this.state.users[existingIndex].password || 'senha123')
-      };
+        email: userData.email.trim().toLowerCase()
+      });
       this.state.users[existingIndex] = user;
-      this.logAudit(currentUser, 'EDITAR', 'Administração', `Usuário ${user.email} atualizado.`, null, JSON.stringify(user), 'GLOBAL');
+      if (previousEmail && previousEmail !== user.email) {
+        void this.deleteErpAccessDoc(previousEmail).catch(err => console.warn('Falha ao atualizar acesso anterior:', err));
+      }
+      this.logAudit(currentUser, 'EDITAR', 'Administração', `Usuário ${user.email} atualizado (perfil ${user.role}, ativo=${user.active}).`, null, JSON.stringify(user), 'GLOBAL');
     } else {
       const emailLower = userData.email.trim().toLowerCase();
       const duplicate = this.state.users.find(u => u.email.toLowerCase() === emailLower);
@@ -3204,26 +3631,67 @@ class DataService {
         throw new Error(`Já existe um usuário cadastrado com o e-mail ${userData.email}.`);
       }
 
-      user = {
+      user = this.sanitizeUser({
         id: userData.id || `user-${Date.now()}`,
         name: userData.name.trim(),
         email: emailLower,
-        password: userData.password ? userData.password.trim() : 'senha123',
         role: userData.role || 'Regular',
         branch: userData.branch || 'SP',
         active: userData.active ?? true,
-        firstAccess: userData.firstAccess ?? true,
-        isFirstAccess: userData.isFirstAccess ?? true,
+        firstAccess: false,
+        isFirstAccess: false,
         createdAt: new Date().toISOString(),
         department: userData.department || 'Operações',
         phone: userData.phone
-      };
+      });
       this.state.users.unshift(user);
       this.logAudit(currentUser, 'CRIAR', 'Administração', `Novo usuário ${user.email} criado com perfil ${user.role} na unidade ${user.branch}.`, null, JSON.stringify(user), 'GLOBAL');
     }
 
     this.saveState();
+    void this.syncErpAccessDoc(user, currentUser.email).catch(err => console.warn('Falha ao sincronizar /erp_access:', err));
     return user;
+  }
+
+  public async saveUserAndSync(
+    userData: Partial<User>,
+    currentUser: User
+  ): Promise<{ user: User; cloudSynced: boolean; cloudError?: string }> {
+    const user = this.saveUser(userData, currentUser);
+
+    if (!auth.currentUser) {
+      return { user, cloudSynced: false, cloudError: 'Sessão Firebase não autenticada.' };
+    }
+
+    if (this.cloudPushTimer) {
+      clearTimeout(this.cloudPushTimer);
+      this.cloudPushTimer = null;
+    }
+
+    try {
+      await this.syncErpAccessDoc(user, currentUser.email);
+      const dirtySnapshot = Array.from(this.dirtyModules).filter(mod => this.canWriteModule(mod));
+      const modulesToPush = dirtySnapshot.includes('meta') ? dirtySnapshot : ['meta' as ModuleKey, ...dirtySnapshot];
+      modulesToPush.forEach(m => this.dirtyModules.delete(m));
+      try {
+        await Promise.all(modulesToPush.map(m => this.writeModuleToCloud(m)));
+        this.persistMetaTimestamps();
+        this.cloudSyncStatus = {
+          connected: true,
+          lastSync: new Date().toISOString(),
+          databaseId: 'ai-studio-almoxpluserpdeal-24144e17-b53e-44ab-a942-0cee7e733fd0'
+        };
+        return { user, cloudSynced: true };
+      } catch (err: any) {
+        modulesToPush.forEach(m => this.dirtyModules.add(m));
+        throw err;
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Erro desconhecido ao sincronizar usuário na nuvem.';
+      this.cloudSyncStatus.connected = false;
+      this.cloudSyncStatus.error = msg;
+      return { user, cloudSynced: false, cloudError: msg };
+    }
   }
 
   public findUserByEmail(email: string): User | undefined {
@@ -3231,24 +3699,7 @@ class DataService {
     return this.state.users.find(u => u.email.toLowerCase() === clean);
   }
 
-  public resetUserPassword(email: string, newPassword: string): { success: boolean; user: User } {
-    const clean = email.trim().toLowerCase();
-    const user = this.state.users.find(u => u.email.toLowerCase() === clean);
-    if (!user) {
-      throw new Error('Nenhum usuário cadastrado com o e-mail informado.');
-    }
-    if (!newPassword || newPassword.trim().length < 6) {
-      throw new Error('A nova senha deve possuir no mínimo 6 caracteres.');
-    }
-    user.password = newPassword.trim();
-    user.firstAccess = false;
-    user.isFirstAccess = false;
-    this.saveState();
-    this.logAudit(user, 'EDITAR', 'Autenticação', `Senha do usuário ${user.email} foi redefinida com sucesso.`, null, null, user.branch);
-    return { success: true, user };
-  }
-
-  public deleteUser(userId: string, currentUser: User): boolean {
+  public deleteUser(userId: string, currentUser: User, skipAsyncCloud = false): boolean {
     if (currentUser.role !== 'Master' && currentUser.role !== 'Gestor') {
       throw new Error('Apenas usuários com perfil Master ou Gestor podem excluir usuários.');
     }
@@ -3257,13 +3708,65 @@ class DataService {
     }
     const idx = this.state.users.findIndex(u => u.id === userId);
     if (idx === -1) throw new Error('Usuário não encontrado.');
-    if (this.state.users[idx].email?.toLowerCase() === 'zynecta@gmail.com' || this.state.users[idx].id === 'user-master-zynecta') {
-      throw new Error('Não é permitido excluir o usuário Master Titular do sistema (zynecta@gmail.com).');
+    const target = this.state.users[idx];
+    if (this.isBootstrappedMasterEmail(target.email || '') || target.id === 'user-master-zynecta') {
+      throw new Error('Não é permitido excluir contas Master protegidas do sistema.');
     }
-    const deleted = this.state.users.splice(idx, 1)[0];
+    if (currentUser.role === 'Gestor' && target.role === 'Master') {
+      throw new Error('Usuários Gestor não possuem alçada para excluir usuários Master.');
+    }
+    const deleted = this.sanitizeUser(this.state.users.splice(idx, 1)[0]);
     this.logAudit(currentUser, 'EXCLUIR', 'Administração', `Usuário ${deleted.email} removido do sistema.`, JSON.stringify(deleted), null, 'GLOBAL');
-    this.saveState();
+    this.saveState(undefined, skipAsyncCloud);
+    if (!skipAsyncCloud) {
+      void this.deleteErpAccessDoc(deleted.email).catch(err => console.warn('Falha ao remover documento de acesso:', err));
+    }
     return true;
+  }
+
+  public async deleteUserAndSync(
+    userId: string,
+    currentUser: User
+  ): Promise<{ cloudSynced: boolean; cloudError?: string }> {
+    const target = this.state.users.find(u => u.id === userId);
+    const targetEmail = target?.email;
+    this.deleteUser(userId, currentUser, true);
+
+    if (!auth.currentUser) {
+      return { cloudSynced: false, cloudError: 'Sessão Firebase não autenticada.' };
+    }
+
+    if (this.cloudPushTimer) {
+      clearTimeout(this.cloudPushTimer);
+      this.cloudPushTimer = null;
+    }
+
+    try {
+      if (targetEmail) {
+        await this.deleteErpAccessDoc(targetEmail);
+      }
+      const dirtySnapshot = Array.from(this.dirtyModules).filter(mod => this.canWriteModule(mod));
+      const modulesToPush = dirtySnapshot.includes('meta') ? dirtySnapshot : ['meta' as ModuleKey, ...dirtySnapshot];
+      modulesToPush.forEach(m => this.dirtyModules.delete(m));
+      try {
+        await Promise.all(modulesToPush.map(m => this.writeModuleToCloud(m)));
+        this.persistMetaTimestamps();
+        this.cloudSyncStatus = {
+          connected: true,
+          lastSync: new Date().toISOString(),
+          databaseId: 'ai-studio-almoxpluserpdeal-24144e17-b53e-44ab-a942-0cee7e733fd0'
+        };
+        return { cloudSynced: true };
+      } catch (err: any) {
+        modulesToPush.forEach(m => this.dirtyModules.add(m));
+        throw err;
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Erro desconhecido ao remover usuário na nuvem.';
+      this.cloudSyncStatus.connected = false;
+      this.cloudSyncStatus.error = msg;
+      return { cloudSynced: false, cloudError: msg };
+    }
   }
 
   // ==========================================

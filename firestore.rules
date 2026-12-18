@@ -2,227 +2,263 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Helper functions
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL HARDENED HELPERS ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isSignedIn() {
       return request.auth != null;
     }
 
-    function getUserData() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email.size() >= 5
+        && request.auth.token.email.size() <= 128
+        && request.auth.token.email_verified == true;
+    }
+
+    function emailToAccessId(email) {
+      return email.lower().replace('[^a-z0-9_-]', '_');
+    }
+
+    function callerAccessId() {
+      return emailToAccessId(request.auth.token.email);
+    }
+
+    function isBootstrappedMaster() {
+      return isVerifiedUser()
+        && request.auth.token.email.lower() in ['zynecta@gmail.com', 'pccfontoura@gmail.com'];
+    }
+
+    function isProtectedMasterAccessId(accessId) {
+      return accessId in ['zynecta_gmail_com', 'pccfontoura_gmail_com'];
+    }
+
+    function hasErpAccessRecord() {
+      return exists(/databases/$(database)/documents/erp_access/$(callerAccessId()));
+    }
+
+    function callerAccessData() {
+      return get(/databases/$(database)/documents/erp_access/$(callerAccessId())).data;
+    }
+
+    function isActiveErpUser() {
+      return isVerifiedUser()
+        && hasErpAccessRecord()
+        && callerAccessData().active == true;
     }
 
     function isMaster() {
-      return isSignedIn() && (
-        getUserData().profile == 'MASTER' || 
-        getUserData().role == 'Master'
-      );
+      return isActiveErpUser() && callerAccessData().role == 'Master';
     }
 
-    function isRegular() {
-      return isSignedIn() && (
-        getUserData().profile == 'REGULAR' || 
-        getUserData().role == 'Regular'
-      );
+    function isGestor() {
+      return isActiveErpUser() && callerAccessData().role == 'Gestor';
     }
 
-    function isVisitante() {
-      return isSignedIn() && (
-        getUserData().profile == 'VISITANTE' || 
-        getUserData().role == 'Visitante'
-      );
+    function isErpAdmin() {
+      return isActiveErpUser() && (callerAccessData().role in ['Master', 'Gestor']);
     }
 
-    function userCity() {
-      return getUserData().cityId;
+    function isActiveErpContributor() {
+      return isActiveErpUser() && callerAccessData().role != 'Visitante';
     }
 
-    function isUserCity(cityId) {
-      return isMaster() || (isRegular() && cityId == userCity());
+    // --- VALIDATION BLUEPRINTS ---
+    function isValidErpAccess(data) {
+      return data.keys().hasAll(['email', 'name', 'role', 'branch', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'name', 'role', 'branch', 'active', 'updatedAt', 'updatedBy'])
+        && data.email is string
+        && data.email.size() >= 5
+        && data.email.size() <= 128
+        && data.name is string
+        && data.name.size() >= 2
+        && data.name.size() <= 120
+        && data.role is string
+        && (data.role in ['Master', 'Gestor', 'Almoxarife', 'Comprador', 'Regular', 'Visitante'])
+        && data.branch is string
+        && data.branch.size() >= 2
+        && data.branch.size() <= 20
+        && data.branch.matches('^[A-Za-z0-9_\\-]+$')
+        && data.active is bool
+        && data.updatedAt == request.time
+        && (!data.keys().hasAny(['updatedBy']) || (data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 128));
     }
 
-    function canReadCity(cityId) {
-      return isMaster() || (isSignedIn() && cityId == userCity());
+    function isAllowedStateDocId(docId) {
+      return docId in [
+        'almoxplus_meta',
+        'almoxplus_notifications',
+        'almoxplus_catalog',
+        'almoxplus_movements',
+        'almoxplus_inventories',
+        'almoxplus_purchases',
+        'almoxplus_assets',
+        'almoxplus_logs'
+      ];
     }
 
-    // USERS
-    match /users/{userId} {
-      allow read: if isSignedIn() && (isMaster() || request.auth.uid == userId || getUserData().cityId == userCity());
-      allow create, update, delete: if isMaster();
+    function isStateChunkDocId(docId) {
+      return docId.matches('^almoxplus_(meta|notifications|catalog|movements|inventories|purchases|assets|logs)_c_[0-9]{1,2}$');
     }
 
-    // CITIES & UNIDADES (BRANCHES)
-    match /cities/{cityId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isMaster();
+    function isMetaDocId(docId) {
+      return docId == 'almoxplus_meta' || docId.matches('^almoxplus_meta_c_[0-9]{1,2}$');
     }
 
-    match /branches/{branchId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
+    function isValidMetaPayload(data) {
+      return data.chunked == true
+        || (data.data is map
+          && data.data.keys().hasOnly(['branches', 'users', 'settings', 'backupConfig'])
+          && (!data.data.keys().hasAny(['branches']) || (data.data.branches is list && data.data.branches.size() <= 100))
+          && (!data.data.keys().hasAny(['users']) || (data.data.users is list && data.data.users.size() <= 500)));
     }
 
-    // CATEGORIES
-    match /categories/{categoryId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isMaster();
+    function isValidErpStateShard(data) {
+      return data.keys().hasAll(['chunked', 'updatedAt', 'updatedAtMs', 'version'])
+        && data.keys().hasOnly(['data', 'chunked', 'chunkCount', 'updatedAt', 'updatedAtMs', 'version'])
+        && data.chunked is bool
+        && data.updatedAt is string
+        && data.updatedAt.size() >= 10
+        && data.updatedAt.size() <= 64
+        && data.updatedAtMs is number
+        && data.updatedAtMs > 0
+        && data.version == 'v2_sharded'
+        && (
+          (!data.chunked
+            && data.keys().hasAll(['data'])
+            && !data.keys().hasAny(['chunkCount'])
+            && data.data is map)
+          || (data.chunked
+            && data.keys().hasAll(['chunkCount'])
+            && !data.keys().hasAny(['data'])
+            && data.chunkCount is int
+            && data.chunkCount >= 1
+            && data.chunkCount <= 100)
+        );
     }
 
-    // SETTINGS
-    match /settings/{settingId} {
-      allow read: if isSignedIn();
-      allow create, update, delete: if isMaster();
+    function isValidErpStateChunk(data) {
+      return data.keys().hasAll(['index', 'chunk', 'updatedAt', 'updatedAtMs'])
+        && data.keys().hasOnly(['index', 'chunk', 'updatedAt', 'updatedAtMs'])
+        && data.index is int
+        && data.index >= 0
+        && data.index < 100
+        && data.chunk is string
+        && data.chunk.size() >= 1
+        && data.chunk.size() <= 750000
+        && data.updatedAt is string
+        && data.updatedAt.size() >= 10
+        && data.updatedAt.size() <= 64
+        && data.updatedAtMs is number
+        && data.updatedAtMs > 0;
     }
 
-    // PRODUCTS
-    match /products/{productId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
+    // --- READ-ONLY STARTUP CONNECTION SENTINEL ---
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
     }
 
-    // SUPPLIERS
-    match /suppliers/{supplierId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
+    // --- RBAC ACCESS CONTROL DIRECTORY ---
+    match /erp_access/{accessId} {
+      allow get: if isVerifiedUser()
+        && isValidId(accessId)
+        && (accessId == callerAccessId() || isErpAdmin());
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(accessId)
+        && isValidErpAccess(incoming())
+        && emailToAccessId(incoming().email) == accessId
+        && (
+          isMaster()
+          || (isBootstrappedMaster() && accessId == callerAccessId() && incoming().role == 'Master' && incoming().active == true)
+          || (isGestor() && incoming().role != 'Master')
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(accessId)
+        && isValidErpAccess(incoming())
+        && incoming().email == existing().email
+        && (
+          // Tier 1: Master full user role & status management
+          (isMaster()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'branch', 'active', 'updatedAt', 'updatedBy']))
+          // Tier 2: Gestor managing non-Master accounts without privilege escalation
+          || (isGestor()
+            && existing().role != 'Master'
+            && incoming().role != 'Master'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'role', 'branch', 'active', 'updatedAt', 'updatedBy']))
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(accessId)
+        && !isProtectedMasterAccessId(accessId)
+        && (isMaster() || (isGestor() && existing().role != 'Master'));
     }
 
-    // STOCK
-    match /stock/{stockId} {
-      allow read: if isMaster() || (isSignedIn() && resource.data.cityId == userCity());
-      allow create, update: if (isMaster() || (isRegular() && request.resource.data.cityId == userCity())) 
-                           && request.resource.data.quantity >= 0;
-      allow delete: if isMaster();
-    }
-
-    // MOVEMENTS (Immutable audit trail of stock movements)
-    match /movements/{movementId} {
-      allow read: if isMaster() || (isSignedIn() && resource.data.cityId == userCity());
-      allow create: if isMaster() || (isRegular() && request.resource.data.cityId == userCity());
-      allow update, delete: if false; // Jamais excluir ou alterar movimentações
-    }
-
-    // TRANSFERS
-    match /transfers/{transferId} {
-      allow read: if isMaster() || (isSignedIn() && (resource.data.originCity == userCity() || resource.data.destinationCity == userCity()));
-      allow create, update: if isMaster() || (isRegular() && (request.resource.data.originCity == userCity() || request.resource.data.destinationCity == userCity()));
-      allow delete: if isMaster();
-    }
-
-    // PURCHASE REQUESTS
-    match /purchaseRequests/{requestId} {
-      allow read: if isMaster() || (isSignedIn() && resource.data.cityId == userCity());
-      allow create, update: if isMaster() || (isRegular() && request.resource.data.cityId == userCity());
-      allow delete: if isMaster();
-    }
-
-    // PURCHASE QUOTES
-    match /purchaseQuotes/{quoteId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // PURCHASE ORDERS
-    match /purchaseOrders/{orderId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // INVENTORY
-    match /inventory/{inventoryId} {
-      allow read: if isMaster() || (isSignedIn() && resource.data.cityId == userCity());
-      allow create, update: if isMaster() || (isRegular() && request.resource.data.cityId == userCity());
-      allow delete: if isMaster();
-    }
-
-    // INVENTORY ITEMS
-    match /inventoryItems/{itemId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // ASSETS & ASSET HISTORY
-    match /assets/{assetId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    match /assetHistory/{historyId} {
-      allow read: if isSignedIn();
-      allow create: if isMaster() || isRegular();
-      allow update, delete: if false;
-    }
-
-    // COST CENTERS
-    match /costCenters/{costCenterId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // NOTIFICATIONS
-    match /notifications/{notificationId} {
-      allow read: if isSignedIn() && (isMaster() || resource.data.userId == request.auth.uid || resource.data.cityId == userCity());
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // REPORTS & DASHBOARD
-    match /reports/{reportId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    match /dashboard/{docId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // AUDIT LOGS (Direct user manipulation strictly forbidden)
-    match /auditLogs/{logId} {
-      allow read: if isMaster() || (isRegular() && resource.data.city == userCity());
-      allow create: if isSignedIn(); // Log generated automatically on system actions
-      allow update, delete: if false; // Nenhum usuário pode alterar ou apagar logs
-    }
-
-    // AI HISTORY
-    match /aiHistory/{historyId} {
-      allow read: if isSignedIn() && (isMaster() || resource.data.userId == request.auth.uid);
-      allow create: if isSignedIn();
-      allow update, delete: if isMaster();
-    }
-
-    // EMAIL QUEUE
-    match /emailQueue/{emailId} {
-      allow read, create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // ATTACHMENTS
-    match /attachments/{attachmentId} {
-      allow read: if isSignedIn();
-      allow create, update: if isMaster() || isRegular();
-      allow delete: if isMaster();
-    }
-
-    // PRODUCT VALIDITY
-    match /productValidity/{validityId} {
-      allow read: if isMaster() || (isSignedIn() && resource.data.cityId == userCity());
-      allow create, update: if isMaster() || (isRegular() && request.resource.data.cityId == userCity());
-      allow delete: if isMaster();
-    }
-
-    // ERP STATE CLOUD SYNCHRONIZATION (Multi-Device & Multi-Branch Real-Time Sync)
+    // --- MODULAR SHARDED ERP STATE ---
     match /erp_state/{docId} {
-      allow read, write: if true;
+      allow get: if isVerifiedUser()
+        && isValidId(docId)
+        && (isAllowedStateDocId(docId) || isStateChunkDocId(docId) || docId == 'almoxplus_production')
+        && isActiveErpUser();
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(docId)
+        && (
+          (isAllowedStateDocId(docId)
+            && isValidErpStateShard(incoming())
+            && (!isMetaDocId(docId) || isValidMetaPayload(incoming())))
+          || (isStateChunkDocId(docId) && isValidErpStateChunk(incoming()))
+        )
+        && (
+          (isMetaDocId(docId) && isErpAdmin())
+          || (!isMetaDocId(docId) && isActiveErpContributor())
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(docId)
+        && (
+          (isAllowedStateDocId(docId)
+            && isValidErpStateShard(incoming())
+            && (!isMetaDocId(docId) || isValidMetaPayload(incoming())))
+          || (isStateChunkDocId(docId) && isValidErpStateChunk(incoming()))
+        )
+        && (
+          // Tier 1: Master/Gestor updating admin meta shard or operational shards
+          (isErpAdmin()
+            && ((isAllowedStateDocId(docId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['data', 'chunked', 'chunkCount', 'updatedAt', 'updatedAtMs', 'version']))
+              || (isStateChunkDocId(docId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['index', 'chunk', 'updatedAt', 'updatedAtMs']))))
+          // Tier 2: Active operational contributors updating non-meta shards
+          || (!isMetaDocId(docId)
+            && isActiveErpContributor()
+            && ((isAllowedStateDocId(docId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['data', 'chunked', 'chunkCount', 'updatedAt', 'updatedAtMs', 'version']))
+              || (isStateChunkDocId(docId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['index', 'chunk', 'updatedAt', 'updatedAtMs']))))
+        );
+
+      allow delete: if false;
     }
   }
 }
-

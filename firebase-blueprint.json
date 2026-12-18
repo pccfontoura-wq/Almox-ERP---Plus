@@ -1,459 +1,128 @@
 {
   "entities": {
-    "users": {
-      "fields": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "email": { "type": "string" },
-        "profile": { "type": "string", "enum": ["MASTER", "REGULAR", "VISITANTE"] },
-        "cityId": { "type": "string" },
-        "phone": { "type": "string" },
-        "position": { "type": "string" },
-        "active": { "type": "boolean" },
-        "firstAccess": { "type": "boolean" },
-        "lastLogin": { "type": "string" },
-        "photo": { "type": "string" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
+    "ErpAccessUser": {
+      "title": "ERP Access Control Entry",
+      "description": "Minimal RBAC authorization entry keyed by sanitized normalized corporate email. Contains no passwords or sensitive PII beyond login email.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 5,
+          "maxLength": 128,
+          "description": "Normalized lowercase corporate account email (Email/Password or Google Auth)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Display name inside the ERP."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["Master", "Gestor", "Almoxarife", "Comprador", "Regular", "Visitante"],
+          "description": "ERP access role controlling Firestore and UI permissions."
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 20,
+          "pattern": "^[A-Za-z0-9_\\-]+$",
+          "description": "Primary operational unit code."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the user is allowed to authenticate and access ERP data."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update (validated against request.time)."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Email of administrator who updated this access entry."
+        }
+      },
+      "required": ["email", "name", "role", "branch", "active", "updatedAt"]
     },
-    "cities": {
-      "fields": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "state": { "type": "string" },
-        "code": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
+    "ErpStateShard": {
+      "title": "ERP Sharded State Document",
+      "description": "Modular ERP state document stored under /erp_state/{docId} without any user passwords.",
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "description": "Structured module payload (branches, sanitized users, products, movements, inventories, purchases, assets, notifications, or auditLogs)."
+        },
+        "chunked": {
+          "type": "boolean",
+          "description": "Indicates whether large module payload is split across indexed chunk shards."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of indexed chunks when chunked is true."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64,
+          "description": "ISO timestamp string of the shard write."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp used for per-module conflict resolution."
+        },
+        "version": {
+          "type": "string",
+          "enum": ["v2_sharded"],
+          "description": "Schema version marker."
+        }
+      },
+      "required": ["chunked", "updatedAt", "updatedAtMs", "version"]
     },
-    "branches": {
-      "fields": {
-        "id": { "type": "string" },
-        "code": { "type": "string" },
-        "name": { "type": "string" },
-        "corporateName": { "type": "string" },
-        "unitType": { "type": "string", "enum": ["MATRIZ", "UNIDADE_OPERACIONAL", "CENTRO_DISTRIBUICAO", "ADMINISTRATIVA", "OBRA_PROJETO"] },
-        "cnpj": { "type": "string" },
-        "stateRegistration": { "type": "string" },
-        "municipalRegistration": { "type": "string" },
-        "cnae": { "type": "string" },
-        "zipCode": { "type": "string" },
-        "street": { "type": "string" },
-        "number": { "type": "string" },
-        "complement": { "type": "string" },
-        "neighborhood": { "type": "string" },
-        "city": { "type": "string" },
-        "state": { "type": "string" },
-        "address": { "type": "string" },
-        "referencePoint": { "type": "string" },
-        "manager": { "type": "string" },
-        "managerRole": { "type": "string" },
-        "phone": { "type": "string" },
-        "whatsapp": { "type": "string" },
-        "email": { "type": "string" },
-        "operatingHours": { "type": "string" },
-        "areaM2": { "type": "number" },
-        "openingDate": { "type": "string" },
-        "notes": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" }
-      }
+    "ErpStateChunk": {
+      "title": "ERP State Chunk Document",
+      "description": "Indexed payload slice when a sharded module exceeds 700KB.",
+      "type": "object",
+      "properties": {
+        "index": {
+          "type": "integer",
+          "description": "Zero-based chunk sequence index."
+        },
+        "chunk": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 750000,
+          "description": "Bounded serialized payload slice."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64,
+          "description": "ISO timestamp string matching parent shard."
+        },
+        "updatedAtMs": {
+          "type": "number",
+          "description": "Epoch millisecond timestamp matching parent shard."
+        }
+      },
+      "required": ["index", "chunk", "updatedAt", "updatedAtMs"]
+    }
+  },
+  "firestore": {
+    "/erp_access/{accessId}": {
+      "schema": { "$ref": "#/entities/ErpAccessUser" },
+      "description": "Role-based access control directory keyed by sanitized normalized email."
     },
-    "categories": {
-      "fields": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "description": { "type": "string" },
-        "color": { "type": "string" },
-        "icon": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
+    "/erp_state/{docId}": {
+      "schema": { "$ref": "#/entities/ErpStateShard" },
+      "description": "Sharded ERP operational modules and indexed chunk shards for authorized ERP users."
     },
-    "products": {
-      "fields": {
-        "id": { "type": "string" },
-        "automaticCode": { "type": "string" },
-        "name": { "type": "string" },
-        "description": { "type": "string" },
-        "categoryId": { "type": "string" },
-        "unit": { "type": "string" },
-        "minimumStock": { "type": "number" },
-        "maximumStock": { "type": "number" },
-        "reorderPoint": { "type": "number" },
-        "averageCost": { "type": "number" },
-        "currentCost": { "type": "number" },
-        "supplierId": { "type": "string" },
-        "photo": { "type": "string" },
-        "barcode": { "type": "string" },
-        "controlsValidity": { "type": "boolean" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "suppliers": {
-      "fields": {
-        "id": { "type": "string" },
-        "corporateName": { "type": "string" },
-        "tradeName": { "type": "string" },
-        "cnpj": { "type": "string" },
-        "phone": { "type": "string" },
-        "email": { "type": "string" },
-        "contact": { "type": "string" },
-        "address": { "type": "string" },
-        "city": { "type": "string" },
-        "state": { "type": "string" },
-        "zipCode": { "type": "string" },
-        "notes": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "stock": {
-      "fields": {
-        "id": { "type": "string" },
-        "productId": { "type": "string" },
-        "cityId": { "type": "string" },
-        "quantity": { "type": "number" },
-        "reservedQuantity": { "type": "number" },
-        "availableQuantity": { "type": "number" },
-        "lastMovement": { "type": "string" },
-        "lastInventory": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "movements": {
-      "fields": {
-        "id": { "type": "string" },
-        "productId": { "type": "string" },
-        "cityId": { "type": "string" },
-        "userId": { "type": "string" },
-        "movementType": { "type": "string", "enum": ["ENTRADA", "SAIDA", "TRANSFERENCIA", "AJUSTE", "INVENTARIO"] },
-        "quantity": { "type": "number" },
-        "previousBalance": { "type": "number" },
-        "currentBalance": { "type": "number" },
-        "reason": { "type": "string" },
-        "purchaseOrderId": { "type": "string" },
-        "transferId": { "type": "string" },
-        "inventoryId": { "type": "string" },
-        "notes": { "type": "string" },
-        "movementDate": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "transfers": {
-      "fields": {
-        "id": { "type": "string" },
-        "originCity": { "type": "string" },
-        "destinationCity": { "type": "string" },
-        "status": { "type": "string", "enum": ["EM_TRANSITO", "RECEBIDA", "CANCELADA"] },
-        "requestedBy": { "type": "string" },
-        "approvedBy": { "type": "string" },
-        "receivedBy": { "type": "string" },
-        "requestDate": { "type": "string" },
-        "shippingDate": { "type": "string" },
-        "receivingDate": { "type": "string" },
-        "notes": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "purchaseRequests": {
-      "fields": {
-        "id": { "type": "string" },
-        "number": { "type": "string" },
-        "requester": { "type": "string" },
-        "cityId": { "type": "string" },
-        "status": { "type": "string" },
-        "totalValue": { "type": "number" },
-        "priority": { "type": "string" },
-        "notes": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "purchaseQuotes": {
-      "fields": {
-        "id": { "type": "string" },
-        "purchaseRequestId": { "type": "string" },
-        "supplierId": { "type": "string" },
-        "price": { "type": "number" },
-        "deliveryTime": { "type": "string" },
-        "paymentTerms": { "type": "string" },
-        "winner": { "type": "boolean" },
-        "observations": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "purchaseOrders": {
-      "fields": {
-        "id": { "type": "string" },
-        "number": { "type": "string" },
-        "purchaseRequestId": { "type": "string" },
-        "buyer": { "type": "string" },
-        "supplierId": { "type": "string" },
-        "status": { "type": "string", "enum": ["ABERTA", "EM_COTACAO", "AGUARDANDO_APROVACAO", "APROVADA", "COMPRADA", "RECEBIDA_PARCIAL", "RECEBIDA_TOTAL", "CANCELADA"] },
-        "totalValue": { "type": "number" },
-        "invoiceNumber": { "type": "string" },
-        "invoiceValue": { "type": "number" },
-        "invoiceDate": { "type": "string" },
-        "expectedDelivery": { "type": "string" },
-        "deliveryDate": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "inventory": {
-      "fields": {
-        "id": { "type": "string" },
-        "cityId": { "type": "string" },
-        "type": { "type": "string", "enum": ["GERAL", "ROTATIVO"] },
-        "status": { "type": "string" },
-        "startedBy": { "type": "string" },
-        "finishedBy": { "type": "string" },
-        "startDate": { "type": "string" },
-        "finishDate": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "inventoryItems": {
-      "fields": {
-        "id": { "type": "string" },
-        "inventoryId": { "type": "string" },
-        "productId": { "type": "string" },
-        "expectedQuantity": { "type": "number" },
-        "countedQuantity": { "type": "number" },
-        "difference": { "type": "number" },
-        "reason": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "assets": {
-      "fields": {
-        "id": { "type": "string" },
-        "assetNumber": { "type": "string" },
-        "description": { "type": "string" },
-        "productId": { "type": "string" },
-        "responsible": { "type": "string" },
-        "costCenter": { "type": "string" },
-        "deliveryDate": { "type": "string" },
-        "returnDate": { "type": "string" },
-        "status": { "type": "string", "enum": ["EM_USO", "DEVOLVIDO", "BAIXADO"] },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "assetHistory": {
-      "fields": {
-        "id": { "type": "string" },
-        "assetId": { "type": "string" },
-        "action": { "type": "string" },
-        "userId": { "type": "string" },
-        "date": { "type": "string" },
-        "notes": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "costCenters": {
-      "fields": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "description": { "type": "string" },
-        "manager": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "attachments": {
-      "fields": {
-        "id": { "type": "string" },
-        "entity": { "type": "string" },
-        "entityId": { "type": "string" },
-        "fileName": { "type": "string" },
-        "fileType": { "type": "string" },
-        "fileUrl": { "type": "string" },
-        "uploadedBy": { "type": "string" },
-        "uploadDate": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "productValidity": {
-      "fields": {
-        "id": { "type": "string" },
-        "productId": { "type": "string" },
-        "cityId": { "type": "string" },
-        "expirationDate": { "type": "string" },
-        "quantity": { "type": "number" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "productConsumption": {
-      "fields": {
-        "id": { "type": "string" },
-        "productId": { "type": "string" },
-        "cityId": { "type": "string" },
-        "month": { "type": "number" },
-        "year": { "type": "number" },
-        "consumed": { "type": "number" },
-        "averageConsumption": { "type": "number" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "notifications": {
-      "fields": {
-        "id": { "type": "string" },
-        "title": { "type": "string" },
-        "message": { "type": "string" },
-        "type": { "type": "string", "enum": ["ALERTA", "COMPRA", "TRANSFERENCIA", "ESTOQUE", "VALIDADE", "SISTEMA"] },
-        "userId": { "type": "string" },
-        "cityId": { "type": "string" },
-        "read": { "type": "boolean" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "reports": {
-      "fields": {
-        "id": { "type": "string" },
-        "title": { "type": "string" },
-        "type": { "type": "string" },
-        "generatedBy": { "type": "string" },
-        "cityId": { "type": "string" },
-        "date": { "type": "string" },
-        "data": { "type": "object" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" },
-        "createdBy": { "type": "string" },
-        "updatedBy": { "type": "string" }
-      }
-    },
-    "dashboard": {
-      "fields": {
-        "id": { "type": "string" },
-        "summaryType": { "type": "string" },
-        "data": { "type": "object" },
-        "updatedAt": { "type": "string" }
-      }
-    },
-    "auditLogs": {
-      "fields": {
-        "id": { "type": "string" },
-        "module": { "type": "string" },
-        "action": { "type": "string" },
-        "user": { "type": "string" },
-        "city": { "type": "string" },
-        "before": { "type": "object" },
-        "after": { "type": "object" },
-        "ip": { "type": "string" },
-        "browser": { "type": "string" },
-        "date": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" }
-      }
-    },
-    "settings": {
-      "fields": {
-        "id": { "type": "string" },
-        "companyName": { "type": "string" },
-        "theme": { "type": "string" },
-        "logo": { "type": "string" },
-        "emailConfiguration": { "type": "object" },
-        "backupConfiguration": { "type": "object" },
-        "systemVersion": { "type": "string" },
-        "active": { "type": "boolean" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
-      }
-    },
-    "aiHistory": {
-      "fields": {
-        "id": { "type": "string" },
-        "userId": { "type": "string" },
-        "question": { "type": "string" },
-        "answer": { "type": "string" },
-        "date": { "type": "string" }
-      }
-    },
-    "emailQueue": {
-      "fields": {
-        "id": { "type": "string" },
-        "destination": { "type": "string" },
-        "subject": { "type": "string" },
-        "body": { "type": "string" },
-        "status": { "type": "string" },
-        "attempts": { "type": "number" },
-        "sentDate": { "type": "string" }
-      }
+    "/test/connection": {
+      "schema": "ErpStateShard",
+      "description": "Read-only startup connection check sentinel document."
     }
   }
 }

@@ -412,7 +412,18 @@ export const Inventario: React.FC = () => {
     setCreateModalOpen(false);
     setTitle('');
     setTargetCategory('TODAS');
+    if (tabStatus === 'CONCLUIDO') {
+      setTabStatus('EM_ANDAMENTO');
+    }
+    if (pageBranchFilter !== 'TODAS' && pageBranchFilter !== newAudit.branch) {
+      setPageBranchFilter('TODAS');
+    }
     refreshData();
+
+    setSnackMessage({
+      text: `Campanha ${newAudit.code} criada e salva com sucesso para a Unidade ${newAudit.branch}!`,
+      severity: 'success'
+    });
 
     // Open counting modal directly
     setActiveAudit(newAudit);

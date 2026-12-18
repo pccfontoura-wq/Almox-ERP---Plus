@@ -3,11 +3,11 @@ import {
   Box, Typography, Card, Button, Dialog, DialogTitle,
   DialogContent, DialogActions, TextField, MenuItem, Select, FormControl,
   InputLabel, Alert, Chip, Tabs, Tab, IconButton, Tooltip, Snackbar,
-  FormControlLabel, Checkbox, InputAdornment, Switch, Table, TableHead,
+  FormControlLabel, Checkbox, Switch, Table, TableHead,
   TableRow, TableCell, TableBody, Divider
 } from '@mui/material';
 import {
-  Download, Upload, Edit3, Trash2, Eye, EyeOff, KeyRound, Lock, ShieldCheck,
+  Download, Upload, Edit3, Trash2, Lock, ShieldCheck,
   Database, Clock, Play, RotateCcw, CheckCircle2, FileSpreadsheet,
   HardDrive, ShieldAlert, Sparkles, CalendarClock, PackageCheck, ShoppingCart,
   FileJson, RefreshCw, Info, Cloud, Rocket, Laptop, Server, AlertOctagon
@@ -47,7 +47,7 @@ const TRIGGER_LABELS: Record<BackupSnapshot['triggerType'], { label: string; col
 };
 
 export const Administracao: React.FC = () => {
-  const { currentUser, failedAttempts, unlockUser, clearAllLockouts } = useAuth();
+  const { currentUser } = useAuth();
   const { refreshData } = useApp();
 
   // Verificações de segurança e alçadas
@@ -62,11 +62,12 @@ export const Administracao: React.FC = () => {
 
   const [userModalOpen, setUserModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<Partial<User>>({});
-  const [userPassword, setUserPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [requirePasswordChange, setRequirePasswordChange] = useState(true);
-  const [changePasswordToggle, setChangePasswordToggle] = useState(false);
+  const [isSavingUser, setIsSavingUser] = useState(false);
+  const [userTableKeyTick, setUserTableKeyTick] = useState(0);
+  const [deleteConfirmUser, setDeleteConfirmUser] = useState<User | null>(null);
+  const [isDeletingUser, setIsDeletingUser] = useState(false);
+  const [purgeConfirmOpen, setPurgeConfirmOpen] = useState(false);
+  const [deleteConfirmSnapshot, setDeleteConfirmSnapshot] = useState<BackupSnapshot | null>(null);
 
   const [formError, setFormError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -169,9 +170,9 @@ export const Administracao: React.FC = () => {
 
   const handleDeleteUser = (user: User) => {
     if (!currentUser) return;
-    if (isTitularMaster(user)) {
+    if (isTitularMaster(user) || dataService.isBootstrappedMasterEmail(user.email || '')) {
       setToastSeverity('error');
-      setToastMessage('Não é permitido excluir o usuário Master Titular do sistema.');
+      setToastMessage('Não é permitido excluir uma conta Master protegida do sistema.');
       return;
     }
     if (user.id === currentUser.id) {
@@ -179,16 +180,31 @@ export const Administracao: React.FC = () => {
       setToastMessage('Você não pode excluir o seu próprio usuário logado.');
       return;
     }
-    if (confirm(`Deseja realmente remover o usuário ${user.name} (${user.email})?`)) {
-      try {
-        dataService.deleteUser(user.id, currentUser);
-        refreshData();
+    setDeleteConfirmUser(user);
+  };
+
+  const handleConfirmDeleteUser = async () => {
+    if (!currentUser || !deleteConfirmUser || isDeletingUser) return;
+    setIsDeletingUser(true);
+    try {
+      const { cloudSynced, cloudError } = await dataService.deleteUserAndSync(deleteConfirmUser.id, currentUser);
+      const removedName = deleteConfirmUser.name;
+      setDeleteConfirmUser(null);
+      refreshData();
+      if (cloudSynced) {
         setToastSeverity('success');
-        setToastMessage(`Usuário ${user.name} removido com sucesso.`);
-      } catch (err: any) {
-        setToastSeverity('error');
-        setToastMessage(err.message);
+        setToastMessage(`Usuário ${removedName} removido e sincronizado com a nuvem com sucesso.`);
+      } else {
+        setToastSeverity('warning');
+        setToastMessage(
+          `Usuário ${removedName} removido localmente, mas houve pendência ao sincronizar no Firestore (${cloudError || 'sem conexão'}).`
+        );
       }
+    } catch (err: any) {
+      setToastSeverity('error');
+      setToastMessage(err.message || 'Erro ao excluir usuário.');
+    } finally {
+      setIsDeletingUser(false);
     }
   };
 
@@ -221,69 +237,32 @@ export const Administracao: React.FC = () => {
       }
     },
     { id: 'branch', label: 'Unidade Principal', accessor: (u) => u.branch },
-    { id: 'isFirstAccess', label: 'Primeiro Acesso', accessor: (u) => u.isFirstAccess ? 'Sim (Exige Troca)' : 'Não' },
+    {
+      id: 'authProvider',
+      label: 'Autenticação',
+      accessor: () => 'E-mail/Senha ou Google (Firebase)',
+      render: () => (
+        <Chip
+          label="Firebase Auth"
+          size="small"
+          variant="outlined"
+          color="primary"
+          className="font-semibold text-[10px] h-5"
+        />
+      )
+    },
     {
       id: 'loginStatus',
       label: 'Status / Acesso',
-      accessor: (u) => {
-        const attempt = failedAttempts[u.email.toLowerCase().trim()];
-        if (attempt?.blocked) return 'Bloqueado (3 Tentativas)';
-        return u.active ? 'Ativo' : 'Inativo';
-      },
-      render: (u) => {
-        const attempt = failedAttempts[u.email.toLowerCase().trim()];
-        const isBlocked = Boolean(attempt?.blocked);
-        if (isBlocked) {
-          return (
-            <div className="flex items-center gap-1.5">
-              <Chip
-                label="Bloqueado (3 falhas)"
-                color="error"
-                size="small"
-                className="font-bold text-[10px] h-5"
-              />
-              <Tooltip title="Clique para desbloquear o acesso deste usuário">
-                <Button
-                  size="small"
-                  variant="contained"
-                  onClick={() => {
-                    unlockUser(u.email);
-                    try {
-                      const pending = JSON.parse(localStorage.getItem('almoxplus_unlock_requests') || '[]');
-                      const nextPending = pending.filter((item: string) => item.toLowerCase() !== u.email.toLowerCase());
-                      localStorage.setItem('almoxplus_unlock_requests', JSON.stringify(nextPending));
-                    } catch {
-                      // ignore
-                    }
-                    setToastSeverity('success');
-                    setToastMessage(`Acesso do usuário ${u.name} (${u.email}) foi desbloqueado com sucesso.`);
-                  }}
-                  className="text-[10px] py-0 px-2 h-5 font-bold rounded shadow-none text-slate-900 bg-amber-400 hover:bg-amber-500 normal-case"
-                >
-                  Desbloquear
-                </Button>
-              </Tooltip>
-            </div>
-          );
-        }
-        return (
-          <div className="flex items-center gap-1">
-            <Chip
-              label={u.active ? 'Ativo' : 'Inativo'}
-              color={u.active ? 'success' : 'default'}
-              size="small"
-              className="font-medium text-[10px] h-5"
-            />
-            {attempt && attempt.count > 0 && (
-              <Chip
-                label={`${attempt.count}/3 falhas`}
-                size="small"
-                className="text-[9px] h-4 bg-amber-50 text-amber-800 border border-amber-200"
-              />
-            )}
-          </div>
-        );
-      }
+      accessor: (u) => (u.active ? 'Ativo' : 'Inativo'),
+      render: (u) => (
+        <Chip
+          label={u.active ? 'Ativo' : 'Inativo'}
+          color={u.active ? 'success' : 'default'}
+          size="small"
+          className="font-medium text-[10px] h-5"
+        />
+      )
     },
     {
       id: 'actions',
@@ -304,11 +283,6 @@ export const Administracao: React.FC = () => {
                 onClick={() => {
                   setFormError(null);
                   setEditingUser({ ...u });
-                  setUserPassword('');
-                  setConfirmPassword('');
-                  setShowPassword(false);
-                  setRequirePasswordChange(u.firstAccess ?? false);
-                  setChangePasswordToggle(false);
                   setUserModalOpen(true);
                 }}
                 className="text-xs py-0.5 px-2.5 rounded-lg border-slate-300 dark:border-slate-700"
@@ -326,7 +300,7 @@ export const Administracao: React.FC = () => {
               </Tooltip>
             )}
 
-            {!isTargetTitular && currentUser?.id !== u.id && (
+            {!isTargetTitular && !dataService.isBootstrappedMasterEmail(u.email || '') && currentUser?.id !== u.id && (
               <Tooltip title="Excluir Usuário">
                 <IconButton
                   size="small"
@@ -372,9 +346,9 @@ export const Administracao: React.FC = () => {
     { id: 'branch', label: 'Unidade', accessor: (l) => l.branch }
   ];
 
-  const handleSaveUser = (e: React.FormEvent) => {
+  const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentUser) return;
+    if (!currentUser || isSavingUser) return;
     setFormError(null);
 
     const isTargetTitular = isTitularMaster(editingUser);
@@ -389,56 +363,50 @@ export const Administracao: React.FC = () => {
     }
 
     const isNew = !editingUser.id;
-
-    if (isNew) {
-      if (!userPassword || userPassword.trim().length < 6) {
-        setFormError('A senha inicial de acesso deve possuir pelo menos 6 caracteres.');
-        return;
-      }
-      if (userPassword !== confirmPassword) {
-        setFormError('A confirmação de senha não confere com a senha inicial digitada.');
-        return;
-      }
-    } else if (changePasswordToggle) {
-      if (!userPassword || userPassword.trim().length < 6) {
-        setFormError('A nova senha deve possuir pelo menos 6 caracteres.');
-        return;
-      }
-      if (userPassword !== confirmPassword) {
-        setFormError('A confirmação de senha não confere com a nova senha digitada.');
-        return;
-      }
-    }
+    setIsSavingUser(true);
 
     try {
       const u: Partial<User> = {
         ...editingUser,
         name: editingUser.name?.trim() || '',
-        email: editingUser.email?.trim() || '',
+        email: editingUser.email?.trim().toLowerCase() || '',
         role: editingUser.role || 'Regular',
         branch: editingUser.branch || 'SP',
         active: editingUser.active ?? true,
-        firstAccess: isNew ? requirePasswordChange : (changePasswordToggle ? requirePasswordChange : (editingUser.firstAccess ?? false)),
-        isFirstAccess: isNew ? requirePasswordChange : (changePasswordToggle ? requirePasswordChange : (editingUser.isFirstAccess ?? false)),
+        firstAccess: false,
+        isFirstAccess: false,
         department: editingUser.department?.trim() || 'Operações',
         phone: editingUser.phone?.trim()
       };
 
-      if (isNew || changePasswordToggle) {
-        u.password = userPassword.trim();
-      }
-
-      const saved = dataService.saveUser(u, currentUser);
+      const { user: saved, cloudSynced, cloudError } = await dataService.saveUserAndSync(u, currentUser);
       setUserModalOpen(false);
       setEditingUser({});
+
+      if (isNew) {
+        if (selectedBranchFilter !== 'TODAS' && selectedBranchFilter !== saved.branch) {
+          setSelectedBranchFilter('TODAS');
+        }
+        setUserTableKeyTick(t => t + 1);
+      }
+
       refreshData();
-      setToastSeverity('success');
-      setToastMessage(isNew 
-        ? `Usuário ${saved.name} cadastrado com sucesso!`
-        : `Usuário ${saved.name} atualizado com sucesso!`
-      );
+      if (cloudSynced) {
+        setToastSeverity('success');
+        setToastMessage(isNew
+          ? `Usuário ${saved.name} cadastrado e sincronizado na nuvem! No 1º acesso, ele deve clicar em "Primeiro Acesso / Criar Senha" na tela de login.`
+          : `Permissões de ${saved.name} atualizadas e sincronizadas na nuvem!`
+        );
+      } else {
+        setToastSeverity('warning');
+        setToastMessage(
+          `Usuário ${saved.name} salvo localmente, mas houve pendência ao gravar no Firestore (${cloudError || 'sem conexão'}). Clique em "Forçar Sincronização" para confirmar na nuvem.`
+        );
+      }
     } catch (err: any) {
       setFormError(err.message);
+    } finally {
+      setIsSavingUser(false);
     }
   };
 
@@ -611,17 +579,22 @@ export const Administracao: React.FC = () => {
 
   const handleDeleteSnapshot = (snap: BackupSnapshot) => {
     if (!currentUser) return;
-    if (confirm(`Deseja remover o ponto de restauração ${snap.code} do cofre de backups?`)) {
-      try {
-        dataService.deleteBackupSnapshot(snap.id, currentUser);
-        setRefreshTick(t => t + 1);
-        refreshData();
-        setToastSeverity('info');
-        setToastMessage(`Ponto de restauração ${snap.code} removido do cofre.`);
-      } catch (err: any) {
-        setToastSeverity('error');
-        setToastMessage(err.message);
-      }
+    setDeleteConfirmSnapshot(snap);
+  };
+
+  const handleConfirmDeleteSnapshot = () => {
+    if (!currentUser || !deleteConfirmSnapshot) return;
+    try {
+      const code = deleteConfirmSnapshot.code;
+      dataService.deleteBackupSnapshot(deleteConfirmSnapshot.id, currentUser);
+      setDeleteConfirmSnapshot(null);
+      setRefreshTick(t => t + 1);
+      refreshData();
+      setToastSeverity('info');
+      setToastMessage(`Ponto de restauração ${code} removido do cofre.`);
+    } catch (err: any) {
+      setToastSeverity('error');
+      setToastMessage(err.message);
     }
   };
 
@@ -699,20 +672,7 @@ export const Administracao: React.FC = () => {
                   variant="outlined"
                   color="error"
                   startIcon={<Trash2 className="w-4 h-4 text-rose-600" />}
-                  onClick={() => {
-                    if (window.confirm('Deseja remover todos os usuários de teste/demonstração? Apenas o Master Titular (zynecta@gmail.com) e contas reais serão mantidos.')) {
-                      try {
-                        const res = dataService.purgeDemoUsers(currentUser);
-                        refreshData();
-                        setRefreshTick(t => t + 1);
-                        setToastSeverity('success');
-                        setToastMessage(`${res.removedCount} usuário(s) de teste removido(s) com sucesso. Ambiente higienizado.`);
-                      } catch (e: any) {
-                        setToastSeverity('error');
-                        setToastMessage(e.message || 'Erro ao remover usuários de teste.');
-                      }
-                    }
-                  }}
+                  onClick={() => setPurgeConfirmOpen(true)}
                   className="font-bold text-xs rounded-xl border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50"
                 >
                   Expurgar Usuários de Teste
@@ -736,57 +696,24 @@ export const Administracao: React.FC = () => {
             </div>
           </div>
 
-          {Object.values(failedAttempts).some((a) => a.blocked) && (
-            <Alert
-              severity="warning"
-              icon={<ShieldAlert className="w-5 h-5 text-amber-600" />}
-              className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-100 font-medium"
-              action={
-                <Button
-                  size="small"
-                  variant="outlined"
-                  color="warning"
-                  onClick={() => {
-                    clearAllLockouts();
-                    try {
-                      localStorage.removeItem('almoxplus_unlock_requests');
-                    } catch {
-                      // ignore
-                    }
-                    setToastSeverity('success');
-                    setToastMessage('Todos os usuários bloqueados foram desbloqueados com sucesso.');
-                  }}
-                  className="font-bold text-xs capitalize text-amber-900 dark:text-amber-100 border-amber-400"
-                >
-                  Desbloquear Todos
-                </Button>
-              }
-            >
-              Existem usuários com o acesso bloqueado por exceder o limite de 3 tentativas incorretas. Você pode desbloqueá-los individualmente na coluna <strong>Status / Acesso</strong> abaixo ou clicar em &ldquo;Desbloquear Todos&rdquo;.
-            </Alert>
-          )}
-
           <DataTable
+            key={`users-table-${userTableKeyTick}`}
             title="Usuários e Permissões de Acesso (RBAC)"
-            subTitle="Gerenciamento de níveis de permissão com acesso a todas as unidades corporativas."
+            subTitle="Gerenciamento de níveis de permissão com acesso via E-mail/Senha ou Google (Firebase Auth) em todas as unidades."
             columns={userColumns}
             data={filteredUsers}
+            initialUnitFilter="GLOBAL"
             onAddClick={() => {
               setFormError(null);
               setEditingUser({
                 name: '',
                 email: '',
-                role: currentUser?.role === 'Gestor' ? 'Regular' : 'Regular',
-                branch: 'SP',
+                role: 'Regular',
+                branch: selectedBranchFilter !== 'TODAS' ? selectedBranchFilter : 'SP',
+                active: true,
                 department: '',
-                phone: '',
-                isFirstAccess: true
+                phone: ''
               });
-              setUserPassword('senha123');
-              setConfirmPassword('senha123');
-              setShowPassword(false);
-              setRequirePasswordChange(true);
-              setChangePasswordToggle(false);
               setUserModalOpen(true);
             }}
             addButtonLabel="Cadastrar Novo Usuário"
@@ -1977,173 +1904,167 @@ export const Administracao: React.FC = () => {
                 />
               </div>
 
-              {/* PASSWORD CONFIGURATION SECTION */}
-              {!editingUser.id ? (
-                <Box className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 text-slate-800 dark:text-slate-100 font-bold text-sm">
-                      <KeyRound className="w-4 h-4 text-amber-500" />
-                      <span>Definir Senha Inicial de Acesso</span>
-                    </div>
-                    <Button
-                      size="small"
-                      variant="text"
-                      onClick={() => {
-                        setUserPassword('senha123');
-                        setConfirmPassword('senha123');
-                      }}
-                      className="text-[11px] normal-case text-blue-600 dark:text-blue-400 font-semibold"
-                    >
-                      Usar padrão: senha123
-                    </Button>
+              <Box className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <Typography variant="body2" className="font-bold text-slate-800 dark:text-slate-100">
+                      Status de Acesso ao ERP
+                    </Typography>
+                    <Typography variant="caption" className="text-slate-500 dark:text-slate-400 block">
+                      Usuários inativos são bloqueados imediatamente pelas regras do Firestore.
+                    </Typography>
                   </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <TextField
-                      fullWidth
-                      label="Senha Inicial *"
-                      type={showPassword ? 'text' : 'password'}
-                      value={userPassword}
-                      onChange={(e) => setUserPassword(e.target.value)}
-                      required
-                      helperText="Mínimo 6 caracteres"
-                      slotProps={{
-                        input: {
-                          startAdornment: (
-                            <InputAdornment position="start">
-                              <Lock className="w-4 h-4 text-slate-400" />
-                            </InputAdornment>
-                          ),
-                          endAdornment: (
-                            <InputAdornment position="end">
-                              <IconButton size="small" onClick={() => setShowPassword(!showPassword)} edge="end">
-                                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                              </IconButton>
-                            </InputAdornment>
-                          )
-                        }
-                      }}
-                    />
-
-                    <TextField
-                      fullWidth
-                      label="Confirmar Senha *"
-                      type={showPassword ? 'text' : 'password'}
-                      value={confirmPassword}
-                      onChange={(e) => setConfirmPassword(e.target.value)}
-                      required
-                      helperText="Repita a senha digitada"
-                    />
-                  </div>
-
                   <FormControlLabel
                     control={
-                      <Checkbox
-                        checked={requirePasswordChange}
-                        onChange={(e) => setRequirePasswordChange(e.target.checked)}
-                        color="primary"
-                        size="small"
+                      <Switch
+                        checked={editingUser.active ?? true}
+                        disabled={Boolean(editingUser.id && isTitularMaster(editingUser))}
+                        onChange={(e) => setEditingUser({ ...editingUser, active: e.target.checked })}
+                        color="success"
                       />
                     }
-                    label={
-                      <Typography variant="caption" className="text-slate-600 dark:text-slate-300 font-medium">
-                        Exigir alteração de senha obrigatória no primeiro login do usuário
-                      </Typography>
-                    }
+                    label={editingUser.active ?? true ? 'Ativo' : 'Inativo'}
                   />
-                </Box>
-              ) : (
-                <Box className="p-4 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
-                  <FormControlLabel
-                    control={
-                      <Checkbox
-                        checked={changePasswordToggle}
-                        onChange={(e) => setChangePasswordToggle(e.target.checked)}
-                        color="primary"
-                        size="small"
-                      />
-                    }
-                    label={
-                      <Typography variant="body2" className="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                        <KeyRound className="w-4 h-4 text-amber-500" />
-                        Redefinir Senha de Acesso deste Usuário
-                      </Typography>
-                    }
-                  />
+                </div>
 
-                  {changePasswordToggle && (
-                    <div className="space-y-3 pt-2">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <TextField
-                          fullWidth
-                          label="Nova Senha *"
-                          type={showPassword ? 'text' : 'password'}
-                          value={userPassword}
-                          onChange={(e) => setUserPassword(e.target.value)}
-                          required={changePasswordToggle}
-                          helperText="Mínimo 6 caracteres"
-                          slotProps={{
-                            input: {
-                              startAdornment: (
-                                <InputAdornment position="start">
-                                  <Lock className="w-4 h-4 text-slate-400" />
-                                </InputAdornment>
-                              ),
-                              endAdornment: (
-                                <InputAdornment position="end">
-                                  <IconButton size="small" onClick={() => setShowPassword(!showPassword)} edge="end">
-                                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                                  </IconButton>
-                                </InputAdornment>
-                              )
-                            }
-                          }}
-                        />
-
-                        <TextField
-                          fullWidth
-                          label="Confirmar Nova Senha *"
-                          type={showPassword ? 'text' : 'password'}
-                          value={confirmPassword}
-                          onChange={(e) => setConfirmPassword(e.target.value)}
-                          required={changePasswordToggle}
-                        />
-                      </div>
-
-                      <FormControlLabel
-                        control={
-                          <Checkbox
-                            checked={requirePasswordChange}
-                            onChange={(e) => setRequirePasswordChange(e.target.checked)}
-                            color="primary"
-                            size="small"
-                          />
-                        }
-                        label={
-                          <Typography variant="caption" className="text-slate-600 dark:text-slate-300 font-medium">
-                            Exigir troca desta senha no próximo acesso do usuário
-                          </Typography>
-                        }
-                      />
-                    </div>
-                  )}
-                </Box>
-              )}
+                <Alert severity="info" className="rounded-xl text-xs">
+                  Este colaborador acessará o sistema com <strong>E-mail e Senha</strong> (clicando em <em>Primeiro Acesso / Criar Senha</em> na tela de login) ou via <strong>Conta Google</strong> usando exatamente o e-mail informado acima. Nenhuma senha é armazenada no banco de dados.
+                </Alert>
+              </Box>
             </DialogContent>
             <DialogActions className="p-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800">
-              <Button onClick={() => setUserModalOpen(false)} color="inherit">Cancelar</Button>
+              <Button onClick={() => setUserModalOpen(false)} color="inherit" disabled={isSavingUser}>Cancelar</Button>
               <Button
                 type="submit"
                 variant="contained"
                 color="primary"
+                disabled={isSavingUser}
                 sx={{ color: '#ffffff !important' }}
                 className="font-bold text-white"
               >
-                {editingUser.id ? 'Atualizar Usuário' : 'Cadastrar Usuário'}
+                {isSavingUser
+                  ? 'Salvando e sincronizando...'
+                  : editingUser.id
+                    ? 'Atualizar Usuário'
+                    : 'Cadastrar Usuário'}
               </Button>
             </DialogActions>
           </form>
         )}
+      </Dialog>
+
+      {/* CONFIRM DELETE USER MODAL */}
+      <Dialog
+        open={Boolean(deleteConfirmUser)}
+        onClose={() => !isDeletingUser && setDeleteConfirmUser(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle className="font-bold flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 text-rose-600 dark:text-rose-400">
+          <Trash2 className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+          Confirmar Exclusão de Usuário
+        </DialogTitle>
+        <DialogContent dividers className="space-y-3 py-4">
+          <Typography variant="body2" className="text-slate-700 dark:text-slate-200">
+            Deseja realmente remover o usuário <strong>{deleteConfirmUser?.name}</strong> ({deleteConfirmUser?.email})?
+          </Typography>
+          <Alert severity="warning" className="rounded-xl text-xs">
+            O acesso deste colaborador (E-mail/Senha e Google) será revogado imediatamente no Firestore.
+          </Alert>
+        </DialogContent>
+        <DialogActions className="p-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800">
+          <Button onClick={() => setDeleteConfirmUser(null)} color="inherit" disabled={isDeletingUser}>
+            Cancelar
+          </Button>
+          <Button
+            onClick={handleConfirmDeleteUser}
+            variant="contained"
+            color="error"
+            disabled={isDeletingUser}
+            sx={{ color: '#ffffff !important' }}
+            className="font-bold text-white"
+          >
+            {isDeletingUser ? 'Excluindo...' : 'Excluir Usuário'}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* CONFIRM PURGE DEMO USERS MODAL */}
+      <Dialog
+        open={purgeConfirmOpen}
+        onClose={() => setPurgeConfirmOpen(false)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle className="font-bold flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 text-rose-600 dark:text-rose-400">
+          <Trash2 className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+          Expurgar Usuários de Teste
+        </DialogTitle>
+        <DialogContent dividers className="space-y-3 py-4">
+          <Typography variant="body2" className="text-slate-700 dark:text-slate-200">
+            Deseja remover todos os usuários de teste/demonstração do sistema? Apenas as contas Master protegidas e contas cadastradas manualmente serão mantidas.
+          </Typography>
+        </DialogContent>
+        <DialogActions className="p-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800">
+          <Button onClick={() => setPurgeConfirmOpen(false)} color="inherit">
+            Cancelar
+          </Button>
+          <Button
+            onClick={() => {
+              if (!currentUser) return;
+              try {
+                const res = dataService.purgeDemoUsers(currentUser);
+                setPurgeConfirmOpen(false);
+                refreshData();
+                setRefreshTick(t => t + 1);
+                setToastSeverity('success');
+                setToastMessage(`${res.removedCount} usuário(s) de teste removido(s) com sucesso. Ambiente higienizado.`);
+              } catch (e: any) {
+                setPurgeConfirmOpen(false);
+                setToastSeverity('error');
+                setToastMessage(e.message || 'Erro ao remover usuários de teste.');
+              }
+            }}
+            variant="contained"
+            color="error"
+            sx={{ color: '#ffffff !important' }}
+            className="font-bold text-white"
+          >
+            Confirmar Expurgo
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* CONFIRM DELETE BACKUP SNAPSHOT MODAL */}
+      <Dialog
+        open={Boolean(deleteConfirmSnapshot)}
+        onClose={() => setDeleteConfirmSnapshot(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle className="font-bold flex items-center gap-2 border-b border-slate-200 dark:border-slate-800 text-rose-600 dark:text-rose-400">
+          <Trash2 className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+          Remover Ponto de Restauração
+        </DialogTitle>
+        <DialogContent dividers className="space-y-3 py-4">
+          <Typography variant="body2" className="text-slate-700 dark:text-slate-200">
+            Deseja remover o ponto de restauração <strong>{deleteConfirmSnapshot?.code}</strong> do cofre de backups?
+          </Typography>
+        </DialogContent>
+        <DialogActions className="p-3 bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800">
+          <Button onClick={() => setDeleteConfirmSnapshot(null)} color="inherit">
+            Cancelar
+          </Button>
+          <Button
+            onClick={handleConfirmDeleteSnapshot}
+            variant="contained"
+            color="error"
+            sx={{ color: '#ffffff !important' }}
+            className="font-bold text-white"
+          >
+            Remover Ponto
+          </Button>
+        </DialogActions>
       </Dialog>
 
       <Snackbar

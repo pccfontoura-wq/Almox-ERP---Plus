@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Paper,
   TextField, InputAdornment, IconButton, Button, Checkbox,
@@ -97,10 +97,15 @@ export function DataTable<T extends { id: string }>({
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const [exportFormat, setExportFormat] = useState<'EXCEL' | 'PDF'>('EXCEL');
 
-  // Sync unitFilter when global selectedBranch changes in Navbar
+  const prevSelectedBranchRef = useRef<Branch | 'GLOBAL'>(selectedBranch);
+
+  // Sync unitFilter only when global selectedBranch actually changes in Navbar after initial mount
   useEffect(() => {
-    setUnitFilter(selectedBranch);
-    setPage(0);
+    if (prevSelectedBranchRef.current !== selectedBranch) {
+      prevSelectedBranchRef.current = selectedBranch;
+      setUnitFilter(selectedBranch);
+      setPage(0);
+    }
   }, [selectedBranch]);
 
   const state = dataService.getState();
@@ -412,7 +417,7 @@ export function DataTable<T extends { id: string }>({
 
   const handleResetFilters = () => {
     setSearch('');
-    setUnitFilter(selectedBranch);
+    setUnitFilter(initialUnitFilter ?? selectedBranch);
     setCategoryFilter('TODAS');
     setPeriodFilter('ALL');
     setPage(0);
@@ -583,7 +588,7 @@ export function DataTable<T extends { id: string }>({
         </div>
 
         {/* Custom Date Range Pickers if CUSTOM is selected, or active filter chips */}
-        {(periodFilter === 'CUSTOM' || unitFilter !== selectedBranch || categoryFilter !== 'TODAS' || periodFilter !== 'ALL' || search.trim() !== '') && (
+        {(periodFilter === 'CUSTOM' || unitFilter !== (initialUnitFilter ?? selectedBranch) || categoryFilter !== 'TODAS' || periodFilter !== 'ALL' || search.trim() !== '') && (
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/60 dark:border-slate-700/60">
             <div className="flex flex-wrap items-center gap-2">
               {periodFilter === 'CUSTOM' && (

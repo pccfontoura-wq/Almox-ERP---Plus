@@ -13,6 +13,7 @@ import {
 
 import { dataService } from '../services/dataService';
 import { useApp } from '../context/AppContext';
+import { getUserInitials } from '../utils/userUtils';
 import { useAuth } from '../context/AuthContext';
 import { Breadcrumb } from '../components/Breadcrumb';
 import { CustomKpiBuilder } from '../components/CustomKpiBuilder';
@@ -831,8 +832,8 @@ export const Indicadores: React.FC = () => {
             {buyerMetrics.map((buyer, idx) => (
               <Card key={idx} className="rounded-2xl border border-slate-200 dark:border-slate-800 p-5 bg-slate-50 dark:bg-slate-900">
                 <div className="flex items-center gap-3 mb-4">
-                  <div className="p-3 rounded-full bg-blue-600 text-white font-bold text-sm">
-                    {buyer.name.charAt(0)}
+                  <div className="w-10 h-10 rounded-full bg-blue-600 text-white font-bold text-sm flex items-center justify-center shrink-0">
+                    {getUserInitials(buyer.name)}
                   </div>
                   <div>
                     <Typography variant="subtitle1" className="font-extrabold text-sm text-slate-900 dark:text-slate-100">
